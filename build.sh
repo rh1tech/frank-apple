@@ -1,13 +1,14 @@
 #!/bin/bash
 # Build FRANK Apple for one frank-sdk board and video output.
 #
-# Usage: ./build.sh [--board ID] [--video hdmi|vga|composite] [--console none|uart|usb]
+# Usage: ./build.sh [--board ID] [--video hdmi|dvi|vga|composite] [--console none|uart|usb]
 #                   [--host native|pio|none] [--cpu MHz]
 #   --board    M1 M2 NA NB FZ FN Z0 PC AF OL (default M2)
-#   --video    hdmi (every board), vga (M1, M2, PC), composite (M2, 504 MHz)
+#   --video    hdmi (every board), dvi (plain DVI over PIO for older monitors,
+#              no HDMI sound), vga (M1, M2, PC), composite (M2, 504 MHz)
 #   --console  the board's default unless given (see CMakeLists.txt)
 #   --host     the board's default unless given
-#   --cpu      clk_sys in MHz (default 252; composite always 504)
+#   --cpu      clk_sys in MHz: 252 (default) or 504; composite always 504
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +39,7 @@ done
 
 [[ "$board" =~ ^(M1|M2|NA|NB|FZ|FN|Z0|PC|AF|OL)$ ]] || { echo "Unsupported board: $board" >&2; exit 1; }
 case "$video" in
-    hdmi) ;;
+    hdmi|dvi) ;;
     vga) [[ "$board" =~ ^(M1|M2|PC)$ ]] || { echo "VGA is on M1, M2 and PC only" >&2; exit 1; } ;;
     composite) [[ "$board" == M2 ]] || { echo "Composite is on M2 only" >&2; exit 1; }
                cpu=504 ;;   # frank-sdk runs composite at 504 MHz only
@@ -50,7 +51,10 @@ esac
 
 board_lc="$(printf '%s' "$board" | tr '[:upper:]' '[:lower:]')"
 build="$root/build/${board_lc}-${video}-${console:-default}-${host:-default}-${cpu}"
-args=(-DFRANK_BOARD="$board" -DFRANK_VIDEO_OUT="$video" -DAPPLE_CPU_MHZ="$cpu" -DCMAKE_BUILD_TYPE=Release)
+out="$video"
+[[ "$video" == dvi ]] && out=hdmi
+args=(-DFRANK_BOARD="$board" -DFRANK_VIDEO_OUT="$out" -DAPPLE_CPU_MHZ="$cpu" -DCMAKE_BUILD_TYPE=Release)
+[[ "$video" == dvi ]] && args+=(-DFRANK_HDMI_BACKEND=murm)
 [[ -n "$console" ]] && args+=(-DFRANK_CONSOLE="$console")
 [[ -n "$host" ]] && args+=(-DFRANK_USB_HOST="$host")
 cmake -S "$root" -B "$build" "${args[@]}"

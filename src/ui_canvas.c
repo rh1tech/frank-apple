@@ -358,6 +358,16 @@ void ui_icon(int x, int y, ui_icon_t icon, uint8_t c)
         ui_fill(x + 5, y + 4, 2, 4, UI_BLACK);
         ui_fill(x + 5, y + 9, 2, 2, UI_BLACK);
         break;
+    case UI_ICON_CLOCK:   /* a chip: body and pins */
+        ui_frame(x + 2, y + 2, 8, 8, c);
+        ui_fill(x + 4, y + 4, 4, 4, c);
+        for (int i = 3; i <= 8; i += 2) {
+            ui_fill(x + i, y, 1, 2, c);
+            ui_fill(x + i, y + 10, 1, 2, c);
+            ui_fill(x, y + i, 2, 1, c);
+            ui_fill(x + 10, y + i, 2, 1, c);
+        }
+        break;
     case UI_ICON_INFO:
         ui_fill(x + 2, y, 8, 12, UI_ACCENT);
         ui_fill(x, y + 2, 12, 8, UI_ACCENT);

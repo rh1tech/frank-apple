@@ -1,6 +1,11 @@
 #include "settings_ui.h"
 #include "frank/audio.h"
 #include "frank/video.h"
+#include "frank/clocks.h"
+#include "frank/platform.h"
+#include "frank/psram.h"
+#include "hardware/clocks.h"
+#include "hardware/vreg.h"
 #include "ff.h"
 #include "mii.h"
 #include "mii_audio_i2s.h"
@@ -15,29 +20,50 @@ extern mii_t g_mii;
 
 static bool visible;
 static bool dirty;
+enum { ITEM_OUTPUT, ITEM_VOLUME, ITEM_CLOCK, ITEM_SAVE, ITEM_RESET, ITEM_COUNT };
 static int selected, output = FRANK_AUDIO_HDMI, volume = 16;
+static int cpu_cfg;          /* the saved clock in MHz, 0: the image's own (FRANK_CPU_MHZ) */
+static int cpu_pick;         /* the clock chosen in the menu, not yet applied */
+static bool clock_try;       /* the saved clock is being tried this boot */
+static int clock_failed;     /* a clock that did not start, reverted this boot */
 static char status[40];
-static const char *const labels[] = {"Sound output", "Volume", "Save settings", "Reset Apple II"};
+static const char *const labels[] = {"Sound output", "Volume", "CPU clock", "Save settings", "Reset Apple II"};
+static const int clocks[] = {252, 378, 504};
 static const char *const outputs[] = {"Auto", "I2S", "PWM", "HDMI"};
 static const char *const help[] = {
     "Where the Apple II speaker plays. Left/Right\nchanges it; greyed outputs are not fitted.",
     "Speaker loudness. Left/Right changes it;\n16 is full volume, 0 is silent.",
+    "Left/Right picks the clock, Enter saves it\nand restarts. Greyed clocks do not fit.",
     "Writes the output and volume to\n/apple/frank-apple.cfg on the SD card.",
     "Cold-restarts the emulated Apple II;\nprograms in its memory are lost.",
 };
 
-/* frank-sdk's video keeps its HDMI audio ring in VGA and composite builds
- * too, so frank_audio_available() says yes to HDMI there: the sound would
- * go nowhere. HDMI audio only where the picture goes out over HDMI. */
+/* frank-sdk offers HDMI sound only where the picture is HDMI */
 bool settings_output_available(int out)
 {
-    if (out == FRANK_AUDIO_HDMI) {
-        const char *video = frank_video_backend();
-        if (!strcmp(video, "vga") || !strcmp(video, "composite"))
-            return false;
-    }
     return frank_audio_available((frank_audio_out_t)out);
 }
+
+/* The clocks this build can run: 640x480 wants a multiple of 126 MHz, PIO
+ * HDMI and DVI (murm) a multiple of 252, composite 504, and PIO-USB a
+ * multiple of 12 (378 is not one). */
+static bool clock_fits(int mhz)
+{
+    if (mhz != 252 && mhz != 378 && mhz != 504) return false;
+#if FRANK_VIDEO_OUT_COMPOSITE
+    if (mhz != 504) return false;
+#endif
+#if (FRANK_VIDEO_HDMI_BACKEND_PIO || FRANK_VIDEO_USE_PIO || FRANK_VIDEO_HDMI_MURM) && \
+    !FRANK_VIDEO_OUT_VGA && !FRANK_VIDEO_OUT_COMPOSITE
+    if (mhz == 378) return false;
+#endif
+#if FRANK_USB_HOST == 2
+    if (mhz == 378) return false;
+#endif
+    return true;
+}
+
+static int running_mhz(void) { return (int)(clock_get_hz(clk_sys) / 1000000); }
 
 int settings_audio_output(void) { return output; }
 int settings_volume(void) { return volume; }
@@ -73,6 +99,10 @@ void settings_init(void)
             output = value;
         else if (sscanf(line, "volume=%d", &value) == 1 && value >= 0 && value <= 16)
             volume = value;
+        else if (sscanf(line, "cpu=%d", &value) == 1)
+            cpu_cfg = clock_fits(value) ? value : 0;
+        else if (sscanf(line, "clock_try=%d", &value) == 1)
+            clock_try = value != 0;
     }
     if (f_close(&file) != FR_OK)
         printf("settings: error closing config file\n");
@@ -82,24 +112,78 @@ void settings_init(void)
     }
 }
 
-static void save_settings(void)
+/* Writes the settings; FR_OK when every byte reached the card. */
+static FRESULT write_settings(bool trying)
 {
     FIL file;
     FRESULT result = f_open(&file, "/apple/frank-apple.cfg", FA_CREATE_ALWAYS | FA_WRITE);
-    if (result != FR_OK) {
-        snprintf(status, sizeof(status), "Save failed: %s", ui_fs_error(result));
-        return;
-    }
-    char data[64];
-    int len = snprintf(data, sizeof(data), "audio=%d\nvolume=%d\n", output, volume);
+    if (result != FR_OK)
+        return result;
+    char data[96];
+    int len = snprintf(data, sizeof(data), "audio=%d\nvolume=%d\ncpu=%d\nclock_try=%d\n",
+                       output, volume, cpu_cfg, trying ? 1 : 0);
     UINT written = 0;
     result = f_write(&file, data, len, &written);
     FRESULT closed = f_close(&file);
-    if (result == FR_OK && closed == FR_OK && written == (UINT)len)
+    if (result != FR_OK) return result;
+    if (closed != FR_OK) return closed;
+    return written == (UINT)len ? FR_OK : FR_DENIED;
+}
+
+static void save_settings(void)
+{
+    FRESULT result = write_settings(false);
+    if (result == FR_OK)
         snprintf(status, sizeof(status), "Saved to SD card");
     else
-        snprintf(status, sizeof(status), "Save failed: %s",
-                 ui_fs_error(result != FR_OK ? result : closed != FR_OK ? closed : FR_DENIED));
+        snprintf(status, sizeof(status), "Save failed: %s", ui_fs_error(result));
+}
+
+
+/* At boot, before the picture starts: the saved clock, tried once. The file
+ * says clock_try=1 while a boot at that clock is under way; a boot that
+ * never reached the Apple II (a hang, the watchdog) leaves it there, and the
+ * next boot goes back to the build's clock. Returns true when the clock
+ * moved (the SD card is mounted again by the caller). */
+bool settings_boot_clock(void)
+{
+    if (cpu_cfg == FRANK_CPU_MHZ)
+        cpu_cfg = 0;   /* the image's own clock: nothing to override */
+    cpu_pick = cpu_cfg ? cpu_cfg : running_mhz();
+    if (!cpu_cfg || cpu_cfg == running_mhz())
+        return false;
+    if (clock_try) {
+        printf("settings: the last boot at %d MHz failed, back to %d MHz\n", cpu_cfg, running_mhz());
+        clock_failed = cpu_cfg;
+        cpu_cfg = 0;
+        cpu_pick = running_mhz();
+        write_settings(false);
+        return false;
+    }
+    if (write_settings(true) != FR_OK)
+        return false;   /* no way to undo a bad clock: stay */
+    clock_try = true;
+    const int mhz = cpu_cfg;
+    const unsigned vreg = mhz >= 504 ? VREG_VOLTAGE_1_65 : mhz >= 378 ? VREG_VOLTAGE_1_50 : VREG_VOLTAGE_1_10;
+#ifdef FRANK_FLASH_RXDELAY
+    const int rx = mhz == FRANK_BOARD_CPU_MHZ ? FRANK_FLASH_RXDELAY : -1;
+#else
+    const int rx = -1;
+#endif
+    /* frank-sdk orders voltage and clock for either direction, and keeps
+     * the board's tuned PSRAM read delay to the board's own clock */
+    frank_clocks_apply((unsigned)mhz, vreg, mhz == FRANK_BOARD_CPU_MHZ ? FRANK_FLASH_MHZ : 66, rx);
+    frank_psram_retime(mhz == FRANK_BOARD_CPU_MHZ ? FRANK_PSRAM_MHZ : 133);
+    printf("settings: clk_sys %d MHz\n", running_mhz());
+    return true;
+}
+
+/* The Apple II is running: the tried clock is good. */
+void settings_boot_ok(void)
+{
+    if (!clock_try) return;
+    clock_try = false;
+    write_settings(false);
 }
 
 bool settings_handle_key(uint8_t key)
@@ -109,12 +193,12 @@ bool settings_handle_key(uint8_t key)
     if (key == 0x1b || key == 0xfc) {
         visible = false;
     } else if (key == 0x0b) {
-        selected = (selected + 3) % 4;
+        selected = (selected + ITEM_COUNT - 1) % ITEM_COUNT;
     } else if (key == 0x0a) {
-        selected = (selected + 1) % 4;
+        selected = (selected + 1) % ITEM_COUNT;
     } else if (key == 0x08 || key == 0x15 || key == 0x0d) {
         int delta = key == 0x08 ? -1 : 1;
-        if (selected == 0) {
+        if (selected == ITEM_OUTPUT) {
             int next = (output + delta + 4) % 4;
             if (!settings_output_available(next)) {
                 snprintf(status, sizeof(status), "Output unavailable");
@@ -124,13 +208,37 @@ bool settings_handle_key(uint8_t key)
             } else {
                 snprintf(status, sizeof(status), "Audio switch failed");
             }
-        } else if (selected == 1) {
+        } else if (selected == ITEM_VOLUME) {
             int next = volume + delta;
             if (next >= 0 && next <= 16) volume = next;
             frank_audio_set_volume(16 - volume);
-        } else if (key == 0x0d && selected == 2) {
+        } else if (selected == ITEM_CLOCK && key != 0x0d) {
+            int i = 0;
+            while (i < 3 && clocks[i] != cpu_pick) i++;
+            for (int step = 0; step < 3; step++) {
+                i = (i + delta + 3) % 3;
+                if (clock_fits(clocks[i])) break;
+            }
+            cpu_pick = clocks[i];
+        } else if (selected == ITEM_CLOCK) {
+            if (cpu_pick == running_mhz()) {
+                snprintf(status, sizeof(status), "Already at %d MHz", cpu_pick);
+            } else {
+                int old = cpu_cfg;
+                /* the image's own clock is stored as "none", so a 504 MHz
+                 * image flashed later runs at 504, not at a 252 saved here */
+                cpu_cfg = cpu_pick == FRANK_CPU_MHZ ? 0 : cpu_pick;
+                FRESULT r = write_settings(false);
+                if (r != FR_OK) {
+                    cpu_cfg = old;
+                    snprintf(status, sizeof(status), "Save failed: %s", ui_fs_error(r));
+                } else {
+                    frank_reboot_clean(false);
+                }
+            }
+        } else if (key == 0x0d && selected == ITEM_SAVE) {
             save_settings();
-        } else if (key == 0x0d && selected == 3) {
+        } else if (key == 0x0d && selected == ITEM_RESET) {
             mii_reset(&g_mii, true);
             visible = false;
         }
@@ -138,11 +246,27 @@ bool settings_handle_key(uint8_t key)
     return true;
 }
 
-static const ui_icon_t icons[] = {UI_ICON_SPEAKER, UI_ICON_VOLUME, UI_ICON_SAVE, UI_ICON_RESET};
+static const ui_icon_t icons[] = {UI_ICON_SPEAKER, UI_ICON_VOLUME, UI_ICON_CLOCK, UI_ICON_SAVE, UI_ICON_RESET};
 
 static void draw_value(int x, int y, int w)
 {
-    if (selected == 0) {
+    if (selected == ITEM_CLOCK) {
+        int bw = (w - 2 * 6) / 3;
+        for (int i = 0; i < 3; i++) {
+            char label[12];
+            snprintf(label, sizeof(label), "%d MHz", clocks[i]);
+            ui_button(x + i * (bw + 6), y, bw, 22, label, clocks[i] == cpu_pick, clock_fits(clocks[i]));
+        }
+        char now[48];
+        snprintf(now, sizeof(now), "Running at %d MHz", running_mhz());
+        ui_text(x, y + 32, now, UI_GREY5);
+        if (clock_failed) {
+            snprintf(now, sizeof(now), "%d MHz did not start: back to %d", clock_failed, running_mhz());
+            ui_text(x, y + 46, now, UI_FAIL);
+        }
+        return;
+    }
+    if (selected == ITEM_OUTPUT) {
         int bw = (w - 3 * 6) / 4;
         for (int i = 0; i < 4; i++) {
             bool on = settings_output_available(i);
@@ -151,7 +275,7 @@ static void draw_value(int x, int y, int w)
         char now[40];
         snprintf(now, sizeof(now), "Playing through: %s", output_name());
         ui_text(x, y + 32, now, UI_GREY5);
-    } else if (selected == 1) {
+    } else if (selected == ITEM_VOLUME) {
         int seg = (w - 2) / 16;
         ui_fill(x, y, seg * 16 + 2, 22, UI_WHITE);
         ui_frame(x, y, seg * 16 + 2, 22, UI_BLACK);
@@ -164,7 +288,7 @@ static void draw_value(int x, int y, int w)
         snprintf(now, sizeof(now), volume ? "%d of 16" : "Muted", volume);
         ui_text(x, y + 32, now, UI_GREY5);
     } else {
-        ui_button(x, y, 120, 22, selected == 2 ? "Save" : "Reset", true, true);
+        ui_button(x, y, 120, 22, selected == ITEM_SAVE ? "Save" : "Reset", true, true);
     }
 }
 
@@ -191,10 +315,10 @@ void settings_render(uint8_t *fb, int width, int height)
     bool wide = width >= 480;
     ui_desktop(1, wide ? "Up/Down: select   Left/Right: change   Enter: apply   Esc/F12: close" : NULL);
     int lx = wide ? 12 : 4, ly = wide ? 30 : 22;
-    int lw = wide ? 250 : width - 10, lh = wide ? 268 : 76;  /* as tall as the detail window */
+    int lw = wide ? 250 : width - 10, lh = wide ? 268 : 89;  /* as tall as the detail window */
     int row_h = wide ? 26 : 13;
     int top = ui_window(lx, ly, lw, lh, "Settings", true);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < ITEM_COUNT; i++) {
         int ry = top + 4 + i * row_h;
         bool sel = i == selected;
         if (sel) ui_fill(lx + 4, ry, lw - 8, row_h - 2, UI_ACCENT);
@@ -203,8 +327,9 @@ void settings_render(uint8_t *fb, int width, int height)
         if (wide) ui_icon(lx + 10, ry + (row_h - 14) / 2, icons[i], fg);
         ui_text(lx + (wide ? 30 : 8), ty, labels[i], fg);
         char value[16] = "";
-        if (i == 0) snprintf(value, sizeof(value), "%s", outputs[output]);
-        else if (i == 1) snprintf(value, sizeof(value), "%d", volume);
+        if (i == ITEM_OUTPUT) snprintf(value, sizeof(value), "%s", outputs[output]);
+        else if (i == ITEM_VOLUME) snprintf(value, sizeof(value), "%d", volume);
+        else if (i == ITEM_CLOCK) snprintf(value, sizeof(value), "%d MHz", running_mhz());
         if (value[0]) ui_text_right(lx + lw - 12, ty, value, sel ? UI_ACCENT_LT : UI_GREY5);
     }
 
@@ -223,7 +348,8 @@ void settings_render(uint8_t *fb, int width, int height)
             ui_icon(dx + 12, sy, err ? UI_ICON_WARNING : UI_ICON_INFO, UI_BLACK);
             ui_text(dx + 30, sy + 2, status, err ? UI_FAIL : UI_OK);
         } else {
-            ui_text(dx + 12, sy + 2, "Changes apply at once; Save keeps them.", UI_GREY5);
+            ui_text(dx + 12, sy + 2, selected == ITEM_CLOCK ? "Enter restarts the board at the clock." :
+                    "Changes apply at once; Save keeps them.", UI_GREY5);
         }
 
         int iy = 310;

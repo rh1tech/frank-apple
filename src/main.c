@@ -605,6 +605,15 @@ int main() {
     MII_DEBUG_PRINTF("=================================\n");
     MII_DEBUG_PRINTF("System Clock: %lu MHz\n", clock_get_hz(clk_sys) / 1000000);
     
+    /* The SD card and the settings first: a saved CPU clock is applied
+     * before the picture and the sound start. */
+    bool sd_ok = disk_loader_init() == 0;
+    settings_init();
+    if (settings_boot_clock() && sd_ok) {
+        f_unmount("");
+        sd_ok = disk_loader_init() == 0;   /* clk_peri moved with clk_sys */
+    }
+
     // IMPORTANT: Set buffer and resolution BEFORE graphics_init()
     // because DMA/IRQs start immediately and will read from the buffer
     graphics_set_res(HDMI_WIDTH, HDMI_HEIGHT);
@@ -637,13 +646,8 @@ int main() {
     // Initialize USB HID keyboard/gamepad (if enabled)
     
     // Initialize SD card and scan for disk images
-    MII_DEBUG_PRINTF("Initializing SD card and disk images...\n");
-    if (disk_loader_init() == 0) {
-        MII_DEBUG_PRINTF("SD card ready, found %d disk images\n", g_disk_count);
-    } else {
-        MII_DEBUG_PRINTF("SD card not available (will run without disks)\n");
-    }
-    settings_init();
+    if (!sd_ok)
+        printf("apple: no SD card (running without disks)\n");
     
     // Initialize the Apple IIe emulator
     MII_DEBUG_PRINTF("Initializing Apple IIe emulator...\n");
@@ -790,6 +794,7 @@ int main() {
     frank_console_add("upload", cmd_upload, "SIZE CRC32 /PATH: upload to SD");
     cmd_perf_reset("");
     frank_boot_ok();
+    settings_boot_ok();
     frank_watchdog_start(10000);
     
     // Main emulation loop on core 0

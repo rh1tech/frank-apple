@@ -11,3 +11,5 @@ void settings_render(uint8_t *fb, int width, int height);
 int settings_audio_output(void);
 bool settings_output_available(int out);
 int settings_volume(void);
+bool settings_boot_clock(void);
+void settings_boot_ok(void);

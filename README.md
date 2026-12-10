@@ -26,7 +26,7 @@ PS/2 or USB keyboard.
 
 - Apple IIe with a 65C02: 40- and 80-column text, lo-res, hi-res and double hi-res graphics
 - 80-column text at its full resolution on HDMI (640×480 output)
-- HDMI on every board, VGA on M1, M2 and PC, composite NTSC on M2
+- HDMI on every board, plain DVI for older monitors, VGA on M1, M2 and PC, composite NTSC on M2
 - Sound over HDMI, I2S or PWM, chosen in the F12 settings
 - Two Disk II drives with DSK, DO, PO, NIB, WOZ and BDSK images; writes are kept
 - F11 disk manager: folders, mount, eject, write-protect, delete
@@ -56,7 +56,10 @@ host. On FZ, FN, Z0 and AF the keyboard goes on the PIO-USB port.
 
 1. Download the UF2 for your board and video output from the
    [releases](https://github.com/rh1tech/frank-apple/releases). The files are
-   named `frank_apple_<board>_<video>_<version>.uf2`.
+   named `frank_apple_<board>_<video>_<MHz>_<version>.uf2`. The video is
+   `hdmi`, `dvi` (plain DVI for monitors that refuse HDMI; no sound over the
+   cable), `vga` or `composite`. Each comes at 252 MHz and at 504 MHz
+   (overclocked); composite is 504 MHz only.
 2. Hold BOOTSEL, plug the board in and copy the UF2 to the RP2350 drive, or run
    `picotool load -f FILE.uf2`.
 3. Format an SD card as FAT32 and put disk images in `/apple`.
@@ -66,7 +69,7 @@ host. On FZ, FN, Z0 and AF the keyboard goes on the PIO-USB port.
 | Key | Action |
 |---|---|
 | F11 | Disk manager (gamepad: Select) |
-| F12 | Settings: sound output, volume, save, reset |
+| F12 | Settings: sound output, volume, CPU clock, save, reset |
 | F9 | Show the emulation speed |
 | Scroll Lock | Turbo on or off |
 | Ctrl+Alt+Delete | Reset the Apple II (gamepad: Start+A+B) |
@@ -82,6 +85,9 @@ cache, not to the original image, so keep both files when you move a saved
 disk. "Rebuild disk cache" in the mount dialog discards the saved changes.
 
 Settings take effect at once. Save writes them to `/apple/frank-apple.cfg`.
+The CPU clock (252, 378 or 504 MHz) is saved and applied by restarting; the
+clocks a build cannot run are greyed out. If the board does not start at the
+new clock, the next start goes back to the image's own clock.
 
 ## Building
 
@@ -93,6 +99,7 @@ git clone --recursive https://github.com/rh1tech/frank-apple
 ./build.sh                                  # M2, HDMI
 ./build.sh --board M1 --video vga
 ./build.sh --board NB
+./build.sh --board M1 --video dvi --cpu 504
 ./build.sh --video composite                # M2 only, runs at 504 MHz
 ./build.sh --console usb --host none        # USB serial console, no USB keyboard
 ```
