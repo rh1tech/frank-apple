@@ -11,7 +11,9 @@
 #include "disk_loader.h"
 #include "ff.h"
 #include "pico/stdlib.h"
-#include "../drivers/psram_allocator.h"
+#include "frank/psram.h"
+#include "frank/storage.h"
+#include "frank/platform.h"
 
 // MII emulator headers
 #include "mii.h"
@@ -25,16 +27,16 @@
 #include "debug_log.h"
 
 // Global state
-extern uint8_t vram[2 * RAM_PAGES_PER_POOL * RAM_PAGE_SIZE];
-#define MAX_DISK_IMAGES (sizeof(vram) / sizeof(disk_entry_t))
-disk_entry_t* g_disk_list = (disk_entry_t*)vram;//[MAX_DISK_IMAGES];
+#define MAX_DISK_IMAGES 512
+static disk_entry_t disk_entries[MAX_DISK_IMAGES] FRANK_PSRAM_BSS;
+disk_entry_t* g_disk_list = disk_entries;
 
 #if PICO_RP2350
-// drive0_cache lives in PSRAM to save 228KB of SRAM.
-// PSRAM layout: [drive0 BDSK | drive1 BDSK | HDD cache | ...]
-// HDD_CACHE_BASE in mii_dd_stub.c starts at PSRAM_DATA + 2*BDSK_BYTES.
 #if PSRAM_MAX_FREQ_MHZ
-uint8_t *drive0_cache = PSRAM_DATA;
+static uint8_t disk_cache[3][BDSK_BYTES] FRANK_PSRAM_BSS;
+static uint8_t *drive_cache[2] = {disk_cache[0], disk_cache[1]};
+static uint8_t *staging_cache = disk_cache[2];
+static mii_floppy_t staging_floppy FRANK_PSRAM_BSS;
 #else
 uint8_t drive0_cache[BDSK_BYTES];
 #endif
@@ -42,12 +44,13 @@ uint8_t drive0_cache[BDSK_BYTES];
 
 int g_disk_count = 0;
 loaded_disk_t g_loaded_disks[2] = {0};
+static loaded_disk_t g_selected_disks[2];
+extern const uint8_t noize[MII_FLOPPY_MAX_TRACK_SIZE];
 
 // Static mii_dd_file_t structures for the two drives
 static mii_dd_file_t g_dd_files[2] = {0};
 
 // FatFS objects
-static FATFS fs;
 static bool sd_mounted = false;
 
 // Endian conversion macros for little-endian platforms (ARM is LE)
@@ -62,14 +65,18 @@ static bool sd_mounted = false;
 FIL fp;
 char path[256];
 char selected_dir[128] __scratch_y("selected_dir") = "/apple";
+static bool conversion_active;
+static char conversion_path[256];
+static char conversion_dest[256];
+static char conversion_backup[256];
 
-static bool disk_open_original_image_file(const char *filename, FIL *out_fp, char *out_path, size_t out_path_len) {
+static bool disk_open_original_image_file(const char *directory, const char *filename, FIL *out_fp, char *out_path, size_t out_path_len) {
     if (!sd_mounted)
         return false;
     if (!filename || !out_fp)
         return false;
 
-    snprintf(path, sizeof(path), "%s/%s", selected_dir, filename);
+    snprintf(path, sizeof(path), "%s/%s", directory, filename);
     FRESULT fr = f_open(out_fp, path, FA_READ);
     if (fr != FR_OK) {
         return false;
@@ -81,7 +88,7 @@ static bool disk_open_original_image_file(const char *filename, FIL *out_fp, cha
     return true;
 }
 
-static bool disk_open_bdsk_image_file(FIL *out_fp, const char *filename, char *out_path, size_t out_path_len) {
+static bool disk_open_bdsk_image_file(FIL *out_fp, const char *directory, const char *filename, char *out_path, size_t out_path_len) {
     if (!sd_mounted)
         return false;
     if (!filename || !out_fp)
@@ -89,22 +96,95 @@ static bool disk_open_bdsk_image_file(FIL *out_fp, const char *filename, char *o
 
     const char *dot = strrchr(filename, '.');
     bool is_bdsk = (dot && strcasecmp(dot, ".bdsk") == 0);
-
-    if (is_bdsk) {
-        snprintf(path, sizeof(path), "%s/%s", selected_dir, filename);
-    } else {
-        snprintf(path, sizeof(path), "%s/%s.bdsk", selected_dir, filename);
-    }
+    if (conversion_active)
+        snprintf(path, sizeof(path), "%s", conversion_path);
+    else if (is_bdsk)
+        snprintf(path, sizeof(path), "%s/%s", directory, filename);
+    else
+        snprintf(path, sizeof(path), "%s/%s.bdsk", directory, filename);
     
     FRESULT fr = f_open(out_fp, path, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
     if (fr != FR_OK) {
         return false;
     }
-    if (out_path && out_path_len) {
+    if (out_path && out_path != path && out_path_len) {
         strncpy(out_path, path, out_path_len - 1);
         out_path[out_path_len - 1] = '\0';
     }
     return true;
+}
+
+static int disk_conversion_begin(const loaded_disk_t *disk)
+{
+    if (disk->type == DISK_TYPE_BDSK) {
+        printf("Cannot recreate a BDSK from itself\n");
+        return -1;
+    }
+    int n = snprintf(conversion_dest, sizeof(conversion_dest), "%s/%s.bdsk",
+                     disk->directory, disk->filename);
+    if (n < 0 || (size_t)n + 4 >= sizeof(conversion_dest)) {
+        printf("Disk conversion path too long\n");
+        return -1;
+    }
+    snprintf(conversion_path, sizeof(conversion_path), "%s.tmp", conversion_dest);
+    snprintf(conversion_backup, sizeof(conversion_backup), "%s.bak", conversion_dest);
+    FILINFO info;
+    FRESULT r = f_stat(conversion_backup, &info);
+    if (r != FR_NO_FILE) {
+        printf("Disk conversion backup exists or cannot be checked (%d)\n", r);
+        return -1;
+    }
+    FIL temporary;
+    r = f_open(&temporary, conversion_path, FA_WRITE | FA_CREATE_NEW);
+    if (r != FR_OK) {
+        printf("Cannot create disk conversion temporary file (%d)\n", r);
+        return -1;
+    }
+    r = f_close(&temporary);
+    if (r != FR_OK) {
+        printf("Cannot close disk conversion temporary file (%d)\n", r);
+        FRESULT cleanup = f_unlink(conversion_path);
+        if (cleanup != FR_OK) printf("Cannot remove temporary file (%d)\n", cleanup);
+        return -1;
+    }
+    conversion_active = true;
+    return 0;
+}
+
+static int disk_conversion_commit(void)
+{
+    FILINFO info;
+    FRESULT r = f_stat(conversion_dest, &info);
+    bool had_old = r == FR_OK;
+    if (r != FR_OK && r != FR_NO_FILE) {
+        printf("Cannot check disk conversion destination (%d)\n", r);
+        return -1;
+    }
+    if (had_old) {
+        r = f_rename(conversion_dest, conversion_backup);
+        if (r != FR_OK) {
+            printf("Cannot back up existing disk cache (%d)\n", r);
+            return -1;
+        }
+    }
+    r = f_rename(conversion_path, conversion_dest);
+    if (r != FR_OK) {
+        printf("Cannot install disk cache (%d)\n", r);
+        if (had_old) {
+            FRESULT restore = f_rename(conversion_backup, conversion_dest);
+            if (restore != FR_OK)
+                printf("Cannot restore disk cache; backup remains at %s (%d)\n",
+                       conversion_backup, restore);
+        }
+        return -1;
+    }
+    conversion_active = false;
+    if (had_old) {
+        r = f_unlink(conversion_backup);
+        if (r != FR_OK)
+            printf("Cannot remove disk cache backup %s (%d)\n", conversion_backup, r);
+    }
+    return 0;
 }
 
 //  DOS 3.3 Physical sector order (index is physical sector, value is DOS sector)
@@ -191,11 +271,11 @@ disk_dump_current_track(
 
 #if PICO_RP2350
     if (!drive) { // drive #0
-        memcpy(drive0_cache + track_offset, &desc, sizeof(desc));
-        memcpy(drive0_cache + track_offset + sizeof(desc), floppy->curr_track_data, BDSK_TRACK_DATA_SIZE);
-    } else if (butter_psram_size()) { // drive #1
-        memcpy(PSRAM_DATA + BDSK_BYTES + track_offset, &desc, sizeof(desc));
-        memcpy(PSRAM_DATA + BDSK_BYTES + track_offset + sizeof(desc), floppy->curr_track_data, BDSK_TRACK_DATA_SIZE);
+        memcpy(drive_cache[0] + track_offset, &desc, sizeof(desc));
+        memcpy(drive_cache[0] + track_offset + sizeof(desc), floppy->curr_track_data, BDSK_TRACK_DATA_SIZE);
+    } else if (frank_psram_size()) { // drive #1
+        memcpy(drive_cache[1] + track_offset, &desc, sizeof(desc));
+        memcpy(drive_cache[1] + track_offset + sizeof(desc), floppy->curr_track_data, BDSK_TRACK_DATA_SIZE);
     }
 #endif
 
@@ -204,7 +284,7 @@ disk_dump_current_track(
 
 static int disk_load_floppy_dsk_from_fatfs(int drive, mii_floppy_t *floppy, mii_dd_file_t *file, FIL *fp) {
     FIL target;
-    if (!disk_open_bdsk_image_file(&target, file->pathname, path, sizeof(path))) {
+    if (!disk_open_bdsk_image_file(&target, g_selected_disks[drive].directory, file->pathname, path, sizeof(path))) {
         return -1;
     }
 
@@ -243,8 +323,7 @@ static int disk_load_floppy_dsk_from_fatfs(int drive, mii_floppy_t *floppy, mii_
         if (disk_dump_current_track(drive, track, floppy, file, &target) < 0)
             goto fail;
     }
-    f_close(&target);
-    return 0;
+    return f_close(&target) == FR_OK ? 0 : -1;
 fail:
     f_close(&target);
     return -1;
@@ -252,7 +331,7 @@ fail:
 
 static int disk_load_floppy_nib_from_fatfs(int drive, mii_floppy_t *floppy, mii_dd_file_t *file, FIL *fp) {
     FIL target;
-    if (!disk_open_bdsk_image_file(&target, file->pathname, path, sizeof(path))) {
+    if (!disk_open_bdsk_image_file(&target, g_selected_disks[drive].directory, file->pathname, path, sizeof(path))) {
         return -1;
     }
 
@@ -279,8 +358,7 @@ static int disk_load_floppy_nib_from_fatfs(int drive, mii_floppy_t *floppy, mii_
         if (disk_dump_current_track(drive, track, floppy, file, &target) < 0)
             goto fail;
     }
-    f_close(&target);
-    return 0;
+    return f_close(&target) == FR_OK ? 0 : -1;
 fail:
     f_close(&target);
     return -1;
@@ -290,9 +368,43 @@ static bool disk_woz_chunk_id_is(const mii_woz_chunk_t *chunk, const char id[4])
     return chunk && memcmp((const void *)&chunk->id_le, id, 4) == 0;
 }
 
+static int disk_restore_woz_map(FIL *source, mii_floppy_t *floppy)
+{
+    uint32_t size = (uint32_t)f_size(source);
+    uint32_t offset = sizeof(mii_woz_header_t);
+    while (offset <= size && size - offset >= sizeof(mii_woz_chunk_t)) {
+        mii_woz_chunk_t chunk;
+        UINT got = 0;
+        if (f_lseek(source, offset) != FR_OK ||
+            f_read(source, &chunk, sizeof(chunk), &got) != FR_OK || got != sizeof(chunk))
+            return -1;
+        uint32_t length = le32toh(chunk.size_le);
+        offset += sizeof(chunk);
+        if (length > size - offset)
+            return -1;
+        if (disk_woz_chunk_id_is(&chunk, "TMAP")) {
+            uint8_t map[160];
+            if (length < sizeof(map) ||
+                f_read(source, map, sizeof(map), &got) != FR_OK || got != sizeof(map))
+                return -1;
+            for (unsigned i = 0; i < sizeof(floppy->track_id); i++) {
+                if (map[i] != 0xff && map[i] >= MII_FLOPPY_TRACK_COUNT) {
+                    printf("WOZ quarter track %u refers to unsupported track %u\n", i, map[i]);
+                    return -1;
+                }
+                floppy->track_id[i] = map[i] == 0xff ? MII_FLOPPY_NOISE_TRACK : map[i];
+            }
+            return 0;
+        }
+        offset += length;
+    }
+    printf("WOZ TMAP missing or invalid\n");
+    return -1;
+}
+
 static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_dd_file_t *file, FIL *fp) {
     FIL target;
-    if (!disk_open_bdsk_image_file(&target, file->pathname, path, sizeof(path))) {
+    if (!disk_open_bdsk_image_file(&target, g_selected_disks[drive].directory, file->pathname, path, sizeof(path))) {
         return -1;
     }
 
@@ -300,17 +412,17 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
 	uint8_t magic[4];
 	FRESULT fr = f_lseek(fp, 0);
 	if (fr != FR_OK)
-		return -1;
+		goto fail;
 	UINT br = 0;
 	fr = f_read(fp, magic, sizeof(magic), &br);
 	if (fr != FR_OK || br != sizeof(magic))
-		return -1;
+		goto fail;
 
 	bool is_woz2 = (memcmp(magic, "WOZ2", 4) == 0);
 	bool is_woz1 = (memcmp(magic, "WOZ", 3) == 0 && !is_woz2);
 	if (!is_woz2 && !is_woz1) {
 		printf("%s: not a WOZ file\n", __func__);
-		return -1;
+		goto fail;
 	}
 
 	// Scan chunks (WOZ chunk ordering is not guaranteed)
@@ -323,14 +435,14 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
 	while (off + sizeof(chunk) <= file_size) {
 		fr = f_lseek(fp, off);
 		if (fr != FR_OK)
-			return -1;
+			goto fail;
 		br = 0;
 		fr = f_read(fp, &chunk, sizeof(chunk), &br);
 		if (fr != FR_OK || br != sizeof(chunk))
-			return -1;
+			goto fail;
 		const uint32_t size = le32toh(chunk.size_le);
 		const uint32_t payload_off = off + (uint32_t)sizeof(chunk);
-		if (payload_off + size > file_size)
+		if (size > file_size - payload_off)
 			break;
 		if (disk_woz_chunk_id_is(&chunk, "TMAP")) {
 			tmap_payload_off = payload_off;
@@ -364,9 +476,23 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
 	uint64_t used_tracks = 0;
 	for (int ti = 0; ti < (int)sizeof(floppy->track_id) && ti < (int)sizeof(tmap_track_id); ti++) {
 		uint8_t tid = tmap_track_id[ti];
+		if (tid != 0xff && tid >= MII_FLOPPY_TRACK_COUNT) {
+			printf("%s: unsupported WOZ track %u\n", __func__, tid);
+			goto fail;
+		}
 		floppy->track_id[ti] = (tid == 0xff) ? MII_FLOPPY_NOISE_TRACK : tid;
 		if (tid != 0xff && tid < 64)
 			used_tracks |= (1ULL << tid);
+	}
+
+	/* BDSK requires a valid record for every track, including unmapped ones. */
+	memcpy(floppy->curr_track_data, noize, sizeof(floppy->curr_track_data));
+	for (int i = 0; i < MII_FLOPPY_TRACK_COUNT; i++) {
+		if (!(used_tracks & (1ULL << i))) {
+			floppy->tracks[i].bit_count = 6400 * 8;
+			if (disk_dump_current_track(drive, i, floppy, file, &target) < 0)
+				goto fail;
+		}
 	}
 
 	// Load tracks from TRKS
@@ -382,6 +508,8 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
 			uint32_t bit_count_le;
 		} track[160];
 		br = 0;
+		if (trks_payload_size < sizeof(track))
+			goto fail;
 		fr = f_read(fp, track, sizeof(track), &br);
 		if (fr != FR_OK || br != sizeof(track))
         	goto fail;
@@ -389,9 +517,13 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
 			if (!(used_tracks & (1ULL << i)))
 				continue;
 			const uint32_t bit_count = le32toh(track[i].bit_count_le);
+			if (bit_count == 0 || bit_count > BDSK_MAX_BITS)
+				goto fail;
 			const uint32_t byte_count = (bit_count + 7) >> 3;
 			const uint32_t start_byte = (uint32_t)(le16toh(track[i].start_block_le) << 9);
-			if (byte_count > MII_FLOPPY_MAX_TRACK_SIZE) {
+			const uint32_t block_bytes = (uint32_t)le16toh(track[i].block_count_le) << 9;
+			if (byte_count > MII_FLOPPY_MAX_TRACK_SIZE || byte_count > block_bytes ||
+				start_byte > file_size || block_bytes > file_size - start_byte) {
                 printf("%s: WOZ2 track %d too large (%lu bytes)\n", __func__, i, (unsigned long)byte_count);
 				goto fail;
 			}
@@ -407,10 +539,11 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
             if (disk_dump_current_track(drive, i, floppy, file, &target) < 0)
                 goto fail;
 		}
-        f_close(&target);
-		return 2;
+        return f_close(&target) == FR_OK ? 2 : -1;
 	}
     // WOZ1 TRKS payload is 35 fixed-size track entries (6656 bytes)
+    if (trks_payload_size < 35 * 6656)
+        goto fail;
     for (int i = 0; i < 35 && i < MII_FLOPPY_TRACK_COUNT; i++) {
         uint8_t entry[6656];
         br = 0;
@@ -422,7 +555,7 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
         // Layout: bits[6646] then byte_count_le at offset 6646
         const uint16_t byte_count = disk_le16(entry + 6646);
         const uint16_t bit_count = disk_le16(entry + 6648);
-        if (byte_count > MII_FLOPPY_MAX_TRACK_SIZE) {
+        if (byte_count > 6646 || bit_count == 0 || bit_count > (uint32_t)byte_count * 8) {
             printf("%s: WOZ1 track %d too large (%u bytes)\n", __func__, i, byte_count);
             goto fail;
         }
@@ -432,8 +565,7 @@ static int disk_load_floppy_woz_from_fatfs(int drive, mii_floppy_t *floppy, mii_
         if (disk_dump_current_track(drive, i, floppy, file, &target) < 0)
             goto fail;
     }
-    f_close(&target);
-    return 1;
+    return f_close(&target) == FR_OK ? 1 : -1;
 fail:
     f_close(&target);
     return -1;
@@ -459,13 +591,15 @@ disk_load_floppy_bdsk_track_from_fatfs(
     bdsk_track_desc_t desc;
 #if PICO_RP2350
     if (!drive) { // drive #0
-        memcpy(&desc, drive0_cache + track_offset, sizeof(bdsk_track_desc_t));
-        memcpy(floppy->curr_track_data, drive0_cache + track_offset + sizeof(bdsk_track_desc_t), BDSK_TRACK_DATA_SIZE);
+        memcpy(&desc, drive_cache[0] + track_offset, sizeof(bdsk_track_desc_t));
+        if (desc.bit_count == 0 || desc.bit_count > BDSK_MAX_BITS) return -1;
+        memcpy(floppy->curr_track_data, drive_cache[0] + track_offset + sizeof(bdsk_track_desc_t), BDSK_TRACK_DATA_SIZE);
         goto ok;
     }
-    if (butter_psram_size()) { // drive #1
-        memcpy(&desc, PSRAM_DATA + BDSK_BYTES + track_offset, sizeof(bdsk_track_desc_t));
-        memcpy(floppy->curr_track_data, PSRAM_DATA + BDSK_BYTES + track_offset + sizeof(bdsk_track_desc_t), BDSK_TRACK_DATA_SIZE);
+    if (frank_psram_size()) { // drive #1
+        memcpy(&desc, drive_cache[1] + track_offset, sizeof(bdsk_track_desc_t));
+        if (desc.bit_count == 0 || desc.bit_count > BDSK_MAX_BITS) return -1;
+        memcpy(floppy->curr_track_data, drive_cache[1] + track_offset + sizeof(bdsk_track_desc_t), BDSK_TRACK_DATA_SIZE);
         goto ok;
     }
 #endif
@@ -510,17 +644,17 @@ static int disk_load_floppy_bdsk_from_fatfs(int drive, mii_floppy_t *floppy, mii
     UINT br;
 #if PICO_RP2350
     if (!drive) { // drive #0
-        fr = f_read(fp, drive0_cache, BDSK_BYTES, &br);
+        fr = f_read(fp, drive_cache[0], BDSK_BYTES, &br);
         if (fr != FR_OK || br != BDSK_BYTES)
             return -1;
-        memcpy(&hdr, drive0_cache, sizeof hdr);
+        memcpy(&hdr, drive_cache[0], sizeof hdr);
         goto ok;
     }
-    if (butter_psram_size()) { // drive #1
-        fr = f_read(fp, PSRAM_DATA + BDSK_BYTES, BDSK_BYTES, &br);
+    if (frank_psram_size()) { // drive #1
+        fr = f_read(fp, drive_cache[1], BDSK_BYTES, &br);
         if (fr != FR_OK || br != BDSK_BYTES)
             return -1;
-        memcpy(&hdr, PSRAM_DATA + BDSK_BYTES, sizeof hdr);
+        memcpy(&hdr, drive_cache[1], sizeof hdr);
         goto ok;
     }
 #endif
@@ -555,15 +689,15 @@ bool disk_bdsk_exists2(const char *filename) {
     return f_stat(path, &fno) == FR_OK;
 }
 
-static bool disk_bdsk_exists(const char *filename) {
+static bool disk_bdsk_exists(const char *directory, const char *filename) {
     FILINFO fno;
     const char *dot = strrchr(filename, '.');
     bool is_bdsk = (dot && strcasecmp(dot, ".bdsk") == 0);
 
     if (is_bdsk) {
-        snprintf(path, sizeof(path), "%s/%s", selected_dir, filename);
+        snprintf(path, sizeof(path), "%s/%s", directory, filename);
     } else {
-        snprintf(path, sizeof(path), "%s/%s.bdsk", selected_dir, filename);
+        snprintf(path, sizeof(path), "%s/%s.bdsk", directory, filename);
     }
 
     return f_stat(path, &fno) == FR_OK;
@@ -609,15 +743,14 @@ disk_type_t disk_get_type(const char *filename) {
 int disk_loader_init(void) {
     printf("Initializing SD card...\n");
     
-    FRESULT fr = f_mount(&fs, "", 1);
+    FRESULT fr = frank_sd_mount();
     if (fr != FR_OK) {
         printf("SD card mount failed: %d\n", fr);
         return -1;
     }
-    f_mkdir("/tmp");
-    f_mkdir("/apple");
-    /// TODO: is log
-    f_unlink("/apple.log");
+    fr = f_mkdir("/apple");
+    if (fr != FR_OK && fr != FR_EXIST)
+        printf("Cannot create /apple directory (%d)\n", fr);
     
     sd_mounted = true;
     printf("SD card mounted successfully\n");
@@ -641,12 +774,10 @@ disk_select_name(const FILINFO *fno)
 {
     size_t fname_len = strlen(fno->fname);
 #if FF_USE_LFN
-    if (fname_len < (MAX_FILENAME_LEN - 5)) { // for ".bdsk" space
+    if (fname_len < (MAX_FILENAME_LEN - 5)) {
         return fno->fname;
     }
-    return fno->altname;
-    /* fallback: LFN will be truncated by caller */
-    return fno->fname;
+    return fno->altname[0] ? fno->altname : NULL;
 #else
     /* No LFN at all */
     return fno->fname;
@@ -657,30 +788,20 @@ disk_select_name(const FILINFO *fno)
 int disk_scan_directory(const char* __restrict path) {
     if (!sd_mounted) {
         printf("SD card not mounted\n");
-        return 0;
+        return -1;
     }
     
-    DIR dir;
+    FFDIR dir;
     FILINFO fno;
     
     g_disk_count = 0;
 
-    int wa_mark = 1;
-    
-    // First try /apple directory
     FRESULT fr = f_opendir(&dir, path);
     if (fr != FR_OK) {
-        // Try root directory (temporary W/A)
-        printf("%s not found, checking root directory\n", path);
-        fr = f_opendir(&dir, "/");
-        if (fr != FR_OK) {
-            printf("Failed to open directory: %d\n", fr);
-            return 0;
-        }
-        wa_mark = -1; // return negative result, to mark directory was replaced by root
-    } else {
-        printf("Scanning %s directory...\n", path);
+        printf("Cannot open directory %s (%d)\n", path, fr);
+        return -1;
     }
+    printf("Scanning %s directory...\n", path);
     
     while (g_disk_count < MAX_DISK_IMAGES) {
         fr = f_readdir(&dir, &fno);
@@ -690,17 +811,26 @@ int disk_scan_directory(const char* __restrict path) {
         if (fno.fattrib & AM_DIR) type = DIR_TYPE;
         else type = disk_get_type(fno.fname);
 
-        if (type == DISK_TYPE_UNKNOWN) continue;
-        
-        // Add to list
-        strncpy(g_disk_list[g_disk_count].filename, disk_select_name(&fno), MAX_FILENAME_LEN - 1);
+        const char *name = disk_select_name(&fno);
+        if (!name) {
+            printf("Skipping entry without a usable short name: %s\n", fno.fname);
+            continue;
+        }
+        strncpy(g_disk_list[g_disk_count].filename, name, MAX_FILENAME_LEN - 1);
         g_disk_list[g_disk_count].filename[MAX_FILENAME_LEN - 1] = '\0';
         g_disk_list[g_disk_count].size = fno.fsize;
         g_disk_list[g_disk_count].type = type;
         g_disk_count++;
     }
     
-    f_closedir(&dir);
+    FRESULT close_result = f_closedir(&dir);
+    if (fr != FR_OK || close_result != FR_OK) {
+        printf("Directory scan failed (%d, close %d)\n", fr, close_result);
+        g_disk_count = 0;
+        return -1;
+    }
+    if (g_disk_count == MAX_DISK_IMAGES)
+        printf("Directory list limited to %d entries\n", MAX_DISK_IMAGES);
 
 
     if (g_disk_count > 1) {
@@ -711,7 +841,26 @@ int disk_scan_directory(const char* __restrict path) {
             disk_entry_cmp_name
         );
     }    
-    return wa_mark * g_disk_count;
+    return g_disk_count;
+}
+
+bool disk_image_in_use(const char *directory, const char *filename, int except_drive)
+{
+    for (int i = 0; i < 2; i++) {
+        loaded_disk_t *mounted = &g_loaded_disks[i];
+        if (i == except_drive || !mounted->loaded || strcasecmp(directory, mounted->directory))
+            continue;
+        if (!strcasecmp(filename, mounted->filename))
+            return true;
+        char cache[MAX_FILENAME_LEN + 6];
+        snprintf(cache, sizeof(cache), "%s.bdsk", mounted->filename);
+        if (!strcasecmp(filename, cache))
+            return true;
+        snprintf(cache, sizeof(cache), "%s.bdsk", filename);
+        if (!strcasecmp(cache, mounted->filename))
+            return true;
+    }
+    return false;
 }
 
 // Select a disk image for a drive (image is read from SD on mount)
@@ -726,23 +875,28 @@ int disk_load_image(int drive, int index, bool write) {
     }
     
     disk_entry_t *entry = &g_disk_list[index];
-    loaded_disk_t *disk = &g_loaded_disks[drive];
+    loaded_disk_t *disk = &g_selected_disks[drive];
 
     // Clear previous selection
     memset(disk, 0, sizeof(*disk));
 
     // Validate the file exists by opening it, then close immediately.
-    if (!disk_open_original_image_file(entry->filename, &fp, path, sizeof(path))) {
+    if (entry->type == DISK_TYPE_UNKNOWN || entry->type == DIR_TYPE ||
+        !disk_open_original_image_file(selected_dir, entry->filename, &fp, path, sizeof(path))) {
         printf("Failed to open image for %s\n", entry->filename);
         return -1;
     }
-    f_close(&fp);
+    if (f_close(&fp) != FR_OK) {
+        printf("Failed to close image %s\n", entry->filename);
+        return -1;
+    }
 
     // Update selected disk info
     disk->size = entry->size;
     disk->type = entry->type;
     strncpy(disk->filename, entry->filename, MAX_FILENAME_LEN - 1);
     disk->filename[MAX_FILENAME_LEN - 1] = '\0';
+    snprintf(disk->directory, sizeof(disk->directory), "%s", selected_dir);
     disk->loaded = true;
     disk->write_back = write;
 
@@ -787,7 +941,7 @@ static uint8_t disk_type_to_mii_format(disk_type_t type, const char *filename) {
     }
 }
 
-void disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii);
+int disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii);
 
 // Mount a loaded disk image to the emulator
 // preserve_state: if true, keeps motor/head position for disk swap during game
@@ -797,9 +951,13 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
         return -1;
     }
     
-    loaded_disk_t *disk = &g_loaded_disks[drive];
+    loaded_disk_t *disk = &g_selected_disks[drive];
     if (!disk->loaded || !disk->filename[0]) {
         printf("No disk loaded in drive %d\n", drive + 1);
+        return -1;
+    }
+    if (disk_image_in_use(disk->directory, disk->filename, drive)) {
+        printf("Disk or its cache is already mounted in the other drive\n");
         return -1;
     }
     
@@ -811,17 +969,25 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
         return -1;
     }
     
-    mii_floppy_t *floppy = floppies[drive];
-    mii_dd_file_t *file = &g_dd_files[drive];
+    mii_floppy_t *mounted_floppy = floppies[drive];
 
     /* flush previous disk track before replacing it */
-    uint8_t old_track = floppy->track_id[floppy->qtrack];
-    if (!floppy->write_protected &&
+    uint8_t old_track = mounted_floppy->track_id[mounted_floppy->qtrack];
+    if (!mounted_floppy->write_protected &&
         old_track < MII_FLOPPY_TRACK_COUNT &&
-        floppy->tracks[old_track].dirty)
+        mounted_floppy->tracks[old_track].dirty)
     {
-        disk_write_track(drive, old_track, mii);
+        if (disk_write_track(drive, old_track, mii) < 0) {
+            printf("Cannot replace drive %d: track write failed\n", drive + 1);
+            return -1;
+        }
     }
+    uint8_t *old_cache = drive_cache[drive];
+    drive_cache[drive] = staging_cache;
+    mii_floppy_t *floppy = &staging_floppy;
+    memcpy(floppy, mounted_floppy, sizeof(*floppy));
+    mii_dd_file_t candidate_file;
+    mii_dd_file_t *file = &candidate_file;
     
     // Set up the mii_dd_file_t structure (no file->map backing on RP2350)
     memset(file, 0, sizeof(*file));
@@ -841,6 +1007,10 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
     
     // Initialize the floppy (clears all tracks)
     mii_floppy_init(floppy);
+    if (read_only)
+        floppy->write_protected |= MII_FLOPPY_WP_RO_FILE;
+    else
+        floppy->write_protected &= ~MII_FLOPPY_WP_RO_FILE;
     
     // Restore drive state if preserving (INSERT mode)
     if (preserve_state) {
@@ -852,15 +1022,16 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
                saved_motor, saved_qtrack, (unsigned long)saved_bit_position);
     }
     // we shoul load selected track as last operation, to make floppy->curr_track_data persistent
-    uint8_t track_id = floppy->track_id[floppy->qtrack];
-
     // Load the disk image into the floppy structure
     res = -1;
-    if (bdsk_recreate || !disk_bdsk_exists(file->pathname)) {
+    bool convert = bdsk_recreate || !disk_bdsk_exists(disk->directory, file->pathname);
+    if (convert) {
+        if (disk_conversion_begin(disk) < 0)
+            goto fail;
         // Open the image on SD
-        if (!disk_open_original_image_file(disk->filename, &fp, path, sizeof(path))) {
+        if (!disk_open_original_image_file(disk->directory, disk->filename, &fp, path, sizeof(path))) {
             printf("Failed to open disk image %s\n", disk->filename);
-            return -1;
+            goto fail;
         }
         switch (file->format) {
             case MII_DD_FILE_DSK:
@@ -884,24 +1055,47 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
         }
     } else {
         // bdsk есть → НЕ КОНВЕРТИРУЕМ
-        if (!disk_open_bdsk_image_file(&fp, file->pathname, path, sizeof(path)))
-            return -1;
+        if (!disk_open_bdsk_image_file(&fp, disk->directory, file->pathname, path, sizeof(path)))
+            goto fail;
         res = disk_load_floppy_bdsk_from_fatfs(drive, floppy, file, &fp);
     }
-    f_close(&fp);
-    if (res >= 0) {
-        if (!disk_open_bdsk_image_file(&fp, file->pathname, path, sizeof(path))) {
-            return -1;
+    if (f_close(&fp) != FR_OK)
+        res = -1;
+    if (res >= 0 && disk->type == DISK_TYPE_WOZ) {
+        if (!disk_open_original_image_file(disk->directory, disk->filename, &fp, path, sizeof(path)))
+            res = -1;
+        else {
+            res = disk_restore_woz_map(&fp, floppy);
+            if (f_close(&fp) != FR_OK)
+                res = -1;
         }
-        res = disk_load_floppy_bdsk_track_from_fatfs(drive, floppy, file, &fp, track_id);
-        f_close(&fp);
+    }
+    if (res >= 0) {
+        uint8_t track_id = floppy->track_id[floppy->qtrack];
+        if (track_id >= MII_FLOPPY_TRACK_COUNT) {
+            memcpy(floppy->curr_track_data, noize, sizeof(floppy->curr_track_data));
+        } else {
+            if (!disk_open_bdsk_image_file(&fp, disk->directory, file->pathname, path, sizeof(path))) {
+                goto fail;
+            }
+            res = disk_load_floppy_bdsk_track_from_fatfs(drive, floppy, file, &fp, track_id);
+            if (f_close(&fp) != FR_OK)
+                res = -1;
+        }
     }
 
     if (res < 0) {
         printf("Failed to load disk image to floppy: %d\n", res);
-        return -1;
+        goto fail;
     }
-    
+    if (conversion_active && disk_conversion_commit() < 0)
+        goto fail;
+
+    memcpy(mounted_floppy, floppy, sizeof(*floppy));
+    g_dd_files[drive] = *file;
+    g_loaded_disks[drive] = *disk;
+    staging_cache = old_cache;
+
     // Enable the boot signature so the slot is now bootable
     int enable = 1;
     mii_slot_command(mii, slot, MII_SLOT_D2_SET_BOOT, &enable);
@@ -912,35 +1106,53 @@ int disk_mount_to_emulator(int drive, mii_t *mii, int slot, int preserve_state, 
     
     printf("Disk %s mounted successfully to drive %d\n", disk->filename, drive + 1);
     return 0;
+
+fail:
+    if (conversion_active) {
+        conversion_active = false;
+        FRESULT cleanup = f_unlink(conversion_path);
+        if (cleanup != FR_OK)
+            printf("Cannot remove disk conversion temporary file %s (%d)\n",
+                   conversion_path, cleanup);
+    }
+    drive_cache[drive] = old_cache;
+    return -1;
 }
 
 extern int g_disk2_slot; // slot for Disk II
 
-void disk_reload_track(uint8_t drive, uint8_t track_id, mii_t* mii) {
+int disk_reload_track(uint8_t drive, uint8_t track_id, mii_t* mii) {
+    if (drive >= 2 || track_id >= DSK_TRACKS)
+        return -1;
     loaded_disk_t *disk = &g_loaded_disks[drive];
     if (!disk->loaded || !disk->filename[0]) {
         printf("No disk loaded in drive %d\n", drive + 1);
-        return;
+        return -1;
     }
     // Get the floppy structures from the disk2 card
     mii_floppy_t *floppies[2] = {NULL, NULL};
     int res = mii_slot_command(mii, g_disk2_slot, MII_SLOT_D2_GET_FLOPPY, floppies);
     if (res < 0 || !floppies[drive]) {
         printf("Failed to get floppy structure for drive %d (slot %d)\n", drive + 1, g_disk2_slot);
-        return;
+        return -1;
     }
-    if (!disk_open_bdsk_image_file(&fp, disk->filename, path, sizeof(path))) {
+    if (!disk_open_bdsk_image_file(&fp, disk->directory, disk->filename, path, sizeof(path))) {
         printf("Failed to open disk image %s\n", disk->filename);
-        return;
+        return -1;
     }
     mii_floppy_t *floppy = floppies[drive];
     mii_dd_file_t *file = &g_dd_files[drive];
-    res = disk_load_floppy_bdsk_track_from_fatfs(drive, floppy, file, &fp, track_id);
-    f_close(&fp);
+    staging_floppy.tracks[track_id] = floppy->tracks[track_id];
+    res = disk_load_floppy_bdsk_track_from_fatfs(drive, &staging_floppy, file, &fp, track_id);
+    FRESULT close_result = f_close(&fp);
 
-    if (res < 0) {
-        printf("Failed to load disk image track %d to floppy: %d\n", track_id, res);
+    if (res < 0 || close_result != FR_OK) {
+        printf("Failed to load disk image track %d: %d (close %d)\n", track_id, res, close_result);
+        return -1;
     }
+    memcpy(floppy->curr_track_data, staging_floppy.curr_track_data, sizeof(floppy->curr_track_data));
+    floppy->tracks[track_id] = staging_floppy.tracks[track_id];
+    return 0;
 }
 
 static int
@@ -965,8 +1177,6 @@ disk_write_floppy_bdsk_track_to_fatfs(
     if (f_sync(fp) != FR_OK)
         return -1;
 
-    src->dirty = 0;
-    floppy->seed_saved = floppy->seed_dirty;
     return 0;
 }
 
@@ -990,47 +1200,52 @@ disk_write_floppy_woz_track_to_fatfs(
     return 0;
 }
 
-void disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii) {
+int disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii) {
     loaded_disk_t *disk = &g_loaded_disks[drive];
     if (!disk->loaded || !disk->filename[0]) {
         printf("No disk loaded in drive %d\n", drive + 1);
-        return;
+        return -1;
     }
     if (!disk->write_back) {
         printf("RO disk in drive %d\n", drive + 1);
-        return;
+        return -1;
     }
     // Get the floppy structures from the disk2 card
     mii_floppy_t *floppies[2] = {NULL, NULL};
     int res = mii_slot_command(mii, g_disk2_slot, MII_SLOT_D2_GET_FLOPPY, floppies);
     if (res < 0 || !floppies[drive]) {
         printf("Failed to get floppy structure for drive %d (slot %d)\n", drive + 1, g_disk2_slot);
-        return;
+        return -1;
     }
-    if (!disk_open_bdsk_image_file(&fp, disk->filename, path, sizeof(path))) {
+    if (!disk_open_bdsk_image_file(&fp, disk->directory, disk->filename, path, sizeof(path))) {
         printf("Failed to open disk image %s\n", disk->filename);
-        return;
+        return -1;
     }
     mii_floppy_t *floppy = floppies[drive];
     mii_dd_file_t *file = &g_dd_files[drive];
     res = disk_write_floppy_bdsk_track_to_fatfs(drive, floppy, file, &fp, track_id);
-    f_close(&fp);
+    FRESULT close_result = f_close(&fp);
 
-    if (res < 0) {
-        printf("Failed to write disk image track %d to floppy: %d\n", track_id, res);
+    if (res < 0 || close_result != FR_OK) {
+        printf("Failed to write disk image track %d: %d (close %d)\n",
+               track_id, res, close_result);
+        return -1;
     }
+    floppy->tracks[track_id].dirty = 0;
+    floppy->seed_saved = floppy->seed_dirty;
+    return 0;
 }
 
 // Eject a disk from the emulator
-void disk_eject_from_emulator(int drive, mii_t *mii, int slot) {
-    if (drive < 0 || drive > 1) return;
+int disk_eject_from_emulator(int drive, mii_t *mii, int slot) {
+    if (drive < 0 || drive > 1) return -1;
     
     // Get the floppy structures from the disk2 card
     mii_floppy_t *floppies[2] = {NULL, NULL};
     int res = mii_slot_command(mii, slot, MII_SLOT_D2_GET_FLOPPY, floppies);
     if (res < 0 || !floppies[drive]) {
         printf("Failed to get floppy structure for drive %d\n", drive + 1);
-        return;
+        return -1;
     }
     
     /* 🔴 flush current track before eject */
@@ -1039,7 +1254,10 @@ void disk_eject_from_emulator(int drive, mii_t *mii, int slot) {
         track_id < MII_FLOPPY_TRACK_COUNT &&
         floppies[drive]->tracks[track_id].dirty)
     {
-        disk_write_track(drive, track_id, mii);
+        if (disk_write_track(drive, track_id, mii) < 0) {
+            printf("Cannot eject drive %d: track write failed\n", drive + 1);
+            return -1;
+        }
     }
     
     // Re-initialize the floppy (clears all data, makes it "empty")
@@ -1049,4 +1267,5 @@ void disk_eject_from_emulator(int drive, mii_t *mii, int slot) {
     memset(&g_dd_files[drive], 0, sizeof(g_dd_files[drive]));
     
     printf("Drive %d ejected\n", drive + 1);
+    return 0;
 }

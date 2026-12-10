@@ -1,3 +1,3 @@
-[submodule "pico-extras"]
-	path = pico-extras
-	url = https://github.com/raspberrypi/pico-extras
+[submodule "frank-sdk"]
+	path = frank-sdk
+	url = https://github.com/rh1tech/frank-sdk.git

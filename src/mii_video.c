@@ -586,6 +586,7 @@ _mii_line_render_lores(
 #endif // !MII_RP2350 - end of desktop render functions
 
 #if MII_RP2350
+extern void apple_video_capture_at_vblank(void);
 // RP2350 stubs for callback-based rendering system (we use our own direct render)
 static void
 _mii_video_mark_dirty(
@@ -647,6 +648,7 @@ mii_video_vbl_timer_cb(
 		// End of vblank, starting visible area - CLEAR bit 7
 		mii_bank_poke(sw, SWVBL, 0x00);
 		video->vbl_phase = 0;
+		apple_video_capture_at_vblank();
 		return (uint64_t)(MII_VBL_DOWN_CYCLES * mii->speed);
 	}
 }
@@ -1456,7 +1458,43 @@ const uint8_t rp2350_ci_to_hw[16] = {
 };
 
 extern volatile int lock_y;
-static uint8_t line_buffer[320 / 2] __aligned(4) __scratch_x("line_buffer");
+static uint8_t line_buffer[320 / 2] __aligned(4);
+
+static uint32_t hires_color_lut[2048];
+static uint32_t hires_mono_lut[128];
+static bool hires_lut_ready;
+
+static void init_hires_lut(void)
+{
+	if (hires_lut_ready)
+		return;
+	for (unsigned pattern = 0; pattern < 2048; pattern++) {
+		unsigned offset = (pattern & 512) ? 4 : 0;
+		unsigned odd = (pattern & 1024) ? 2 : 0;
+		uint32_t packed = 0;
+		for (unsigned i = 0; i < 7; i++) {
+			unsigned left = (pattern >> i) & 1;
+			unsigned pixel = (pattern >> (i + 1)) & 1;
+			unsigned right = (pattern >> (i + 2)) & 1;
+			unsigned idx = 0;
+			if (pixel)
+				idx = left || right ? 9 : offset + odd + (i & 1) + 1;
+			else if (left && right)
+				idx = offset + odd + 2 - (i & 1);
+			unsigned ci = (unsigned)mii_base_clut.hires[idx];
+			packed |= (uint32_t)rp2350_ci_to_hw[ci & 15] << (i * 4);
+		}
+		hires_color_lut[pattern] = packed;
+	}
+	for (unsigned bits = 0; bits < 128; bits++) {
+		uint32_t packed = 0;
+		for (unsigned i = 0; i < 7; i++)
+			if (bits & (1u << i))
+				packed |= 15u << (i * 4);
+		hires_mono_lut[bits] = packed;
+	}
+	hires_lut_ready = true;
+}
 
 // Render text mode (40 column) to framebuffer - OPTIMIZED
 static void __attribute__((hot))
@@ -1681,7 +1719,6 @@ mii_video_render_hires_rp2350(
 	mii_bank_t *aux_bank = &mii->bank[MII_VIDEO_BANK];
 	mii_video_t *video = &mii->video;
 	const uint8_t HW_BLACK = 0;
-	const uint8_t HW_WHITE = 15;
 	
 	// Check PAGE2 switch to select which HGR page
 	uint32_t sw = mii->sw_state;
@@ -1692,6 +1729,7 @@ mii_video_render_hires_rp2350(
 	// Use the same artifact-color decoding as the desktop renderer (_mii_line_render_hires).
 	const int x_off = (320 - 280) / 2; // 20
 	const bool mono = video->monochrome;
+	init_hires_lut();
 
 	pin_ram_pages_for(main_bank->ua.vram_desc, base_addr, 0x2000);
     pin_ram_pages_for(aux_bank->ua.vram_desc,  base_addr, 0);
@@ -1717,44 +1755,20 @@ mii_video_render_hires_rp2350(
 		uint8_t b1 = line_buf[0];
 		for (int col = 0; col < 40; col++) {
 			uint8_t b2 = (col == 39) ? 0 : line_buf[col + 1];
-			// last 2 pixels, current 7 pixels, next 2 pixels
-			uint16_t run = ((b0 & 0x60) >> 5) |
-						((b1 & 0x7f) << 2) |
-						((b2 & 0x03) << 9);
-			int odd = (col & 1) << 1;
-			int offset = (b1 & 0x80) >> 5; // 0 or 4
-
-			for (int i = 0; i < 7; i++) {
-				uint8_t left = (run >> (1 + i)) & 1;
-				uint8_t pixel = (run >> (2 + i)) & 1;
-				uint8_t right = (run >> (3 + i)) & 1;
-				int idx = 0; // black
-				if (!mono) {
-					if (pixel) {
-						if (left || right) {
-							idx = 9; // white
-						} else {
-							idx = offset + odd + (i & 1) + 1;
-						}
-					} else {
-						if (left && right) {
-							idx = offset + odd + 1 - (i & 1) + 1;
-						}
-					}
-					uint8_t ci = (uint8_t)mii_base_clut.hires[idx];
-					uint8_t hw = rp2350_ci_to_hw[ci & 0x0f];
-					int x = x_off + col * 7 + i;
-					if (x & 1)
-						fb_row[x >> 1] |= hw << 4;
-					else
-						fb_row[x >> 1] |= hw;
-				} else {
-					int x = x_off + col * 7 + i;
-					if (x & 1)
-						fb_row[x >> 1] |= pixel ? (HW_WHITE << 4) : (HW_BLACK << 4);
-					else
-						fb_row[x >> 1] |= pixel ? HW_WHITE : HW_BLACK;
-				}
+			unsigned pattern = ((b0 >> 6) & 1) | ((b1 & 0x7f) << 1) |
+				((b2 & 1) << 8) | ((b1 & 0x80) << 2) | ((col & 1) << 10);
+			uint32_t pixels = mono ? hires_mono_lut[b1 & 0x7f] : hires_color_lut[pattern];
+			uint8_t *out = fb_row + (x_off + col * 7) / 2;
+			if (col & 1) {
+				out[0] |= pixels << 4;
+				out[1] = pixels >> 4;
+				out[2] = pixels >> 12;
+				out[3] = pixels >> 20;
+			} else {
+				out[0] = pixels;
+				out[1] = pixels >> 8;
+				out[2] = pixels >> 16;
+				out[3] = pixels >> 24;
 			}
 			b0 = b1;
 			b1 = b2;

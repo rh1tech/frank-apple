@@ -1,91 +1,58 @@
 #!/bin/bash
-# Build FRANK Apple - Apple IIe emulator for RP2350
+# Build FRANK Apple for one frank-sdk board and video output.
 #
-# Usage: ./build.sh [OPTIONS]
-#   -b, --board      Board variant: M1 (default) or M2
-#   -v, --video      Video output: HDMI (default) or VGA
-#   -a, --audio      Audio output: I2S (default) or PWM
-#   -p, --psram      PSRAM speed in MHz (default: 100)
-#   --nopsram        Build without PSRAM support
-#   -c, --cpu        CPU speed in MHz: 252 (default), 378, 504
-#   --rp2040         Build for RP2040 instead of RP2350
-#   -h, --help       Show this help
+# Usage: ./build.sh [--board ID] [--video hdmi|vga|composite] [--console none|uart|usb]
+#                   [--host native|pio|none] [--cpu MHz]
+#   --board    M1 M2 NA NB FZ FN Z0 PC AF OL (default M2)
+#   --video    hdmi (every board), vga (M1, M2, PC), composite (M2, 504 MHz)
+#   --console  the board's default unless given (see CMakeLists.txt)
+#   --host     the board's default unless given
+#   --cpu      clk_sys in MHz (default 252; composite always 504)
+set -euo pipefail
 
-# Defaults
-BOARD="M1"
-VIDEO="HDMI"
-AUDIO="I2S"
-PSRAM="100"
-CPU="252"
-PLATFORM="rp2350"
-PICO_BOARD="pico2"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+board=M2
+video=hdmi
+console=
+host=
+cpu=252
 
-# Parse arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -b|--board)
-            BOARD="$2"
-            shift 2
-            ;;
-        -v|--video)
-            VIDEO="$2"
-            shift 2
-            ;;
-        -a|--audio)
-            AUDIO="$2"
-            shift 2
-            ;;
-        -p|--psram)
-            PSRAM="$2"
-            shift 2
-            ;;
-        --nopsram)
-            PSRAM=""
-            shift
-            ;;
-        -c|--cpu)
-            CPU="$2"
-            shift 2
-            ;;
-        --rp2040)
-            PLATFORM="rp2040"
-            PICO_BOARD="pico"
-            shift
-            ;;
-        -h|--help)
-            head -15 "$0" | tail -13
-            exit 0
-            ;;
-        *)
-            echo "Unknown option: $1"
-            exit 1
-            ;;
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while (($#)); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        -b|--board|-v|--video|--console|--host|-c|--cpu)
+            if (($# < 2)); then usage >&2; exit 1; fi
+            case "$1" in
+                -b|--board) board="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')" ;;
+                -v|--video) video="$2" ;;
+                --console) console="$2" ;;
+                --host) host="$2" ;;
+                -c|--cpu) cpu="$2" ;;
+            esac
+            shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 
-# Build cmake arguments
-CMAKE_ARGS="-DPICO_BOARD=$PICO_BOARD"
-CMAKE_ARGS="$CMAKE_ARGS -DBOARD_VARIANT=$BOARD"
-CMAKE_ARGS="$CMAKE_ARGS -DVIDEO_TYPE=$VIDEO"
-CMAKE_ARGS="$CMAKE_ARGS -DAUDIO_TYPE=$AUDIO"
-CMAKE_ARGS="$CMAKE_ARGS -DCPU_SPEED=$CPU"
-CMAKE_ARGS="$CMAKE_ARGS -DUSB_HID_ENABLED=0"
+[[ "$board" =~ ^(M1|M2|NA|NB|FZ|FN|Z0|PC|AF|OL)$ ]] || { echo "Unsupported board: $board" >&2; exit 1; }
+case "$video" in
+    hdmi) ;;
+    vga) [[ "$board" =~ ^(M1|M2|PC)$ ]] || { echo "VGA is on M1, M2 and PC only" >&2; exit 1; } ;;
+    composite) [[ "$board" == M2 ]] || { echo "Composite is on M2 only" >&2; exit 1; }
+               cpu=504 ;;   # frank-sdk runs composite at 504 MHz only
+    *) echo "Invalid video output: $video" >&2; exit 1 ;;
+esac
+[[ -z "$console" || "$console" =~ ^(none|uart|usb)$ ]] || { echo "Invalid console" >&2; exit 1; }
+[[ -z "$host" || "$host" =~ ^(native|pio|none)$ ]] || { echo "Invalid USB host" >&2; exit 1; }
+[[ "$cpu" =~ ^[0-9]+$ ]] || { echo "Invalid CPU clock" >&2; exit 1; }
 
-if [[ -n "$PSRAM" ]]; then
-    CMAKE_ARGS="$CMAKE_ARGS -DPSRAM_SPEED=$PSRAM"
-fi
-
-echo "Building FRANK Apple:"
-echo "  Board: $BOARD"
-echo "  Video: $VIDEO"
-echo "  Audio: $AUDIO"
-echo "  CPU: $CPU MHz"
-echo "  PSRAM: ${PSRAM:-none}"
-echo "  Platform: $PLATFORM"
-echo ""
-
-rm -rf ./build
-mkdir build
-cd build
-cmake $CMAKE_ARGS ..
-make -j4
+board_lc="$(printf '%s' "$board" | tr '[:upper:]' '[:lower:]')"
+build="$root/build/${board_lc}-${video}-${console:-default}-${host:-default}-${cpu}"
+args=(-DFRANK_BOARD="$board" -DFRANK_VIDEO_OUT="$video" -DAPPLE_CPU_MHZ="$cpu" -DCMAKE_BUILD_TYPE=Release)
+[[ -n "$console" ]] && args+=(-DFRANK_CONSOLE="$console")
+[[ -n "$host" ]] && args+=(-DFRANK_USB_HOST="$host")
+cmake -S "$root" -B "$build" "${args[@]}"
+cmake --build "$build" --parallel "${JOBS:-8}"
+echo "Firmware: $build/${board_lc}_frank-apple.uf2"

@@ -130,9 +130,9 @@ _mii_floppy_lss_cb(
 		void * param );
 
 // in disk_loader.c :
-void disk_reload_track(uint8_t drive, uint8_t track_id, mii_t* mii);
+int disk_reload_track(uint8_t drive, uint8_t track_id, mii_t* mii);
 // Write back any modified disk image track to SD card
-void disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii);
+int disk_write_track(uint8_t drive, uint8_t track_id, mii_t* mii);
 
 static uint8_t
 _mii_disk2_switch_track(
@@ -145,7 +145,6 @@ _mii_disk2_switch_track(
 	if (qtrack < 0) qtrack = 0;
 	if (qtrack >= MII_FLOPPY_TRACK_COUNT * 4)
 			qtrack = (MII_FLOPPY_TRACK_COUNT * 4) -1;
-	printf("switch_track qt: %d -> %d\n", f->qtrack, qtrack);
 	if (qtrack == f->qtrack)
 		return f->qtrack;
 
@@ -158,16 +157,17 @@ _mii_disk2_switch_track(
         	track_id < MII_FLOPPY_TRACK_COUNT &&
         	f->tracks[track_id].dirty
 		) {
-			disk_write_track(c->selected, track_id, mii);
+			if (disk_write_track(c->selected, track_id, mii) < 0)
+				return f->qtrack;
 		}
 	}
 	if (track_id_new >= MII_FLOPPY_TRACK_COUNT)
 		track_id_new = MII_FLOPPY_NOISE_TRACK;
 	if (track_id != track_id_new) {
-		if (track_id_new != MII_FLOPPY_NOISE_TRACK)
-			disk_reload_track(c->selected, track_id_new, mii);
-		else {
-			printf("noising track %d\n", track_id_new);
+		if (track_id_new != MII_FLOPPY_NOISE_TRACK) {
+			if (disk_reload_track(c->selected, track_id_new, mii) < 0)
+				return f->qtrack;
+		} else {
 			memcpy(f->curr_track_data, noize, sizeof(noize));
 		}
 	}

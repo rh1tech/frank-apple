@@ -10,14 +10,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define PWM_BITS 12
-#define PWM_WRAP ((1 << PWM_BITS) - 1)
-#define PWM_OSR               16
-#define PWM_AUDIO_RATE        11025
-#define PWM_DMA_SAMPLES       (PWM_OSR)
-
 // Audio sample rate
-#define MII_I2S_SAMPLE_RATE     11025
+#define MII_I2S_SAMPLE_RATE     44100
 
 // Audio buffer size in samples (per channel)
 // At 11025 Hz, 512 samples = ~23ms latency
@@ -35,6 +29,7 @@ void mii_audio_i2s_shutdown(void);
 
 // Check if audio is initialized
 bool mii_audio_i2s_is_init(void);
+bool mii_audio_set_output(int output);
 
 // Speaker click - toggles the 1-bit speaker output
 // Called when $C030 is accessed
@@ -57,7 +52,5 @@ void mii_audio_sync_cycle(uint64_t cpu_cycle);
 // Get speaker output level (for visualization)
 int16_t mii_audio_get_speaker_level(void);
 
-// Test beep - plays a simple tone to verify I2S output
-void mii_audio_test_beep(int frequency_hz, int duration_ms);
 
 #endif // MII_AUDIO_I2S_H

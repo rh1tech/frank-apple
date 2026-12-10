@@ -50,17 +50,9 @@ typedef struct sram_page_t {
 
 #if PICO_RP2040
 	#ifdef VIDEO_HDMI
-		#if defined(FEATURE_AUDIO_I2S)
 			#define RAM_PAGES_PER_POOL (252)
-		#else
-			#define RAM_PAGES_PER_POOL (252)
-		#endif
 	#else
-		#if defined(FEATURE_AUDIO_I2S)
 			#define RAM_PAGES_PER_POOL (256)
-		#else
-			#define RAM_PAGES_PER_POOL (256)
-		#endif
 	#endif
 #else
 	#define RAM_PAGES_PER_POOL (256)
@@ -69,7 +61,7 @@ typedef struct sram_page_t {
 #define MAX_PAGES_PER_POOL (256)
 #define SHIFT_AS_DIV (8)
 
-#include <fatfs/ff.h>
+#include "ff.h"
 
 typedef struct vram_t {
 	uint8_t*	raw;			// pointer to direct (raw) RAM/ROM or 

@@ -2,7 +2,7 @@
  * mii_startscreen.h
  *
  * Start screen display for FRANK Apple before emulator initialization
- * Shows system information and waits for user input to proceed
+ * Shows system information before the emulator starts
  */
 
 #ifndef MII_STARTSCREEN_H
@@ -18,13 +18,14 @@ typedef struct {
 #if PSRAM_MAX_FREQ_MHZ
     uint32_t psram_mhz;
     uint32_t psram_sz;
+    uint32_t flash_mhz;
 #endif
-    uint8_t board_variant;
+    const char *board;      /* frank-sdk board ID: M2, NA, ... */
 } mii_startscreen_info_t;
 
 /**
  * Display a start screen with system information
- * Returns 0 when ready to proceed (user presses a key or auto-timeout)
+ * Returns 0 after the display timeout, or -1 if it cannot be drawn
  */
 int mii_startscreen_show(mii_startscreen_info_t *info);
 

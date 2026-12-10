@@ -42,6 +42,7 @@ typedef struct {
     uint32_t size;          // Size of image data
     disk_type_t type;       // Type of disk image
     char filename[MAX_FILENAME_LEN];
+    char directory[128];
     bool loaded;            // True if image is loaded
     bool write_back;        // Unused on RP2350 (kept for compatibility)
 } loaded_disk_t;
@@ -88,6 +89,7 @@ int disk_scan_directory(const char* __restrict path);
 // index: index into g_disk_list
 // Returns 0 on success, -1 on error
 int disk_load_image(int drive, int index, bool write);
+bool disk_image_in_use(const char *directory, const char *filename, int except_drive);
 
 // Unload a disk image (clears selection)
 void disk_unload_image(int drive);
@@ -110,6 +112,6 @@ int disk_mount_to_emulator(int drive, struct mii_t *mii, int slot, int preserve_
 // drive: 0 or 1 (Drive 1 or Drive 2)
 // mii: pointer to the emulator instance
 // slot: slot number where disk2 card is installed (usually 6)
-void disk_eject_from_emulator(int drive, struct mii_t *mii, int slot);
+int disk_eject_from_emulator(int drive, struct mii_t *mii, int slot);
 
 #endif // DISK_LOADER_H

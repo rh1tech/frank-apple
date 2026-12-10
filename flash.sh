@@ -1,22 +1,9 @@
 #!/bin/bash
-# Flash FRANK Apple to connected Pico device
+set -euo pipefail
 
-if [ -n "$1" ]; then
-    FIRMWARE="$1"
-else
-    # Find the newest .uf2 in the build directory
-    FIRMWARE=$(ls -t ./build/*.uf2 2>/dev/null | head -1)
-    if [ -z "$FIRMWARE" ]; then
-        echo "Error: No .uf2 file found in ./build/"
-        echo "Usage: $0 [firmware.uf2]"
-        exit 1
-    fi
-fi
-
-if [ ! -f "$FIRMWARE" ]; then
-    echo "Error: $FIRMWARE not found"
+if (($# != 1)) || [[ ! -f "$1" ]]; then
+    echo "Usage: $0 path/to/firmware.uf2" >&2
     exit 1
 fi
-
-echo "Flashing: $FIRMWARE"
-picotool load -f "$FIRMWARE" && picotool reboot -f
+picotool load -f "$1"
+picotool reboot -f

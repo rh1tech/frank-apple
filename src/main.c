@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pico.h>
-#include <hardware/pwm.h>
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "hardware/vreg.h"
@@ -17,10 +16,7 @@
 #endif
 #include "hardware/dma.h"  // Include DMA header early before mii_sw.h
 
-#include "board_config.h"
-#include "../drivers/psram_allocator.h"
-#include "../drivers/HDMI.h"
-#include "ps2kbd_wrapper.h"
+#include "apple_io.h"
 #include "mii.h"
 #include "mii_sw.h"
 #include "mii_bank.h"
@@ -36,6 +32,11 @@
 #include "mii_startscreen.h"
 #include "disk_ui.h"
 #include "debug_log.h"
+#include "frank/platform.h"
+#include "settings_ui.h"
+#include "console_upload.h"
+
+#include "version.h"
 
 #ifdef MII_RP2350
 #include "mii_disk2_asm.h"
@@ -43,12 +44,57 @@
 
 // Special key codes from keyboard driver
 #define KEY_F11 0xFB
+#define KEY_F12 0xFC
 
 #define CPU_STAT_WINDOW 16
 
 // Flag to indicate emulator is ready
 static volatile bool g_emulator_ready = false;
 static volatile bool video_core_iteration_in_progress = false;
+static volatile bool video_core_paused = false;
+static volatile bool video_render_requested;
+extern void apple_video_update_80(mii_t *mii);
+extern void apple_video_commit_palette(void);
+extern void apple_video_wait_flip(void);
+extern uint8_t *apple_video_back_buffer(void);
+extern void apple_video_present(void);
+extern uint8_t *apple_video_ui_open(int *width, int *height);
+extern uint8_t *apple_video_ui_buffer(int *width, int *height);
+extern void apple_video_ui_shown(void);
+extern void apple_video_ui_close(void);
+extern uint8_t *apple_video_front_buffer(void);
+extern void apple_video_ui_closed(void);
+extern bool apple_video_ui_active(void);
+extern void apple_video_clear(void);
+
+/* Pauses the emulated picture and toggles a menu; the menu takes over the
+ * frame memory until the main loop sees it closed and rebuilds the picture. */
+static void toggle_ui(void (*toggle)(void), bool (*visible)(void))
+{
+    video_core_paused = true;
+    __dmb();
+    while (video_core_iteration_in_progress)
+        tight_loop_contents();
+    apple_video_wait_flip();
+    toggle();
+    if (visible() && !apple_video_ui_active()) {
+        int width, height;
+        apple_video_ui_open(&width, &height);
+    }
+}
+static void toggle_disk_ui(void) {
+    if (!settings_visible())
+        toggle_ui(disk_ui_toggle, disk_ui_is_visible);
+}
+static void toggle_settings_ui(void) {
+    if (!disk_ui_is_visible())
+        toggle_ui(settings_toggle, settings_visible);
+}
+static bool ui_visible(void) { return disk_ui_is_visible() || settings_visible(); }
+static void ui_handle_key(uint8_t key) {
+    if (settings_visible()) settings_handle_key(key);
+    else disk_ui_handle_key(key);
+}
 
 typedef struct {
     uint32_t cycles;
@@ -58,6 +104,163 @@ typedef struct {
 static cpu_frame_stat_t cpu_stat[CPU_STAT_WINDOW];
 static uint8_t cpu_stat_pos = 0;
 static uint8_t cpu_stat_count = 0;
+static uint32_t perf_start_us, perf_frames, perf_slow_frames, perf_max_us;
+static uint64_t perf_work_us;
+static volatile uint32_t render_frames, render_total_us, render_max_us;
+static uint32_t perf_render_start, perf_render_time_start, perf_video_start;
+static bool test80_mode;
+static char upload_request[256];
+static bool upload_pending;
+extern char selected_dir[128];
+extern mii_t g_mii;
+
+static void cmd_perf_reset(const char *args) {
+    (void)args;
+    perf_start_us = time_us_32();
+    perf_frames = perf_slow_frames = perf_max_us = 0;
+    perf_work_us = 0;
+    perf_render_start = render_frames;
+    perf_render_time_start = render_total_us;
+    perf_video_start = get_frame_count();
+    printf("apple: performance counters reset\n");
+}
+
+static void cmd_perf(const char *args) {
+    (void)args;
+    uint32_t elapsed = time_us_32() - perf_start_us;
+    uint32_t renders = render_frames - perf_render_start;
+    printf("apple: frames=%lu elapsed_ms=%lu fps_x100=%lu work_avg_us=%lu "
+           "work_max_us=%lu slow=%lu video_frames=%lu renders=%lu "
+           "render_avg_us=%lu render_max_us=%lu\n",
+           (unsigned long)perf_frames, (unsigned long)(elapsed / 1000),
+           (unsigned long)(elapsed ? (uint64_t)perf_frames * 100000000 / elapsed : 0),
+           (unsigned long)(perf_frames ? perf_work_us / perf_frames : 0),
+           (unsigned long)perf_max_us, (unsigned long)perf_slow_frames,
+           (unsigned long)(get_frame_count() - perf_video_start),
+           (unsigned long)renders,
+           (unsigned long)(renders ? (render_total_us - perf_render_time_start) / renders : 0),
+           (unsigned long)render_max_us);
+}
+
+static void cmd_files(const char *args) {
+    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
+    const char *dir = *args ? args : "/apple";
+    FILINFO info;
+    if (f_stat(dir, &info) != FR_OK || !(info.fattrib & AM_DIR)) {
+        printf("apple: cannot open directory %s\n", dir);
+        return;
+    }
+    int count = disk_scan_directory(dir);
+    if (count < 0) {
+        printf("apple: directory scan failed\n");
+        return;
+    }
+    for (int i = 0; i < count; i++)
+        printf("%s %s\n", g_disk_list[i].type == DIR_TYPE ? "dir " : "file",
+               g_disk_list[i].filename);
+    printf("apple: %d entries\n", count);
+}
+
+static void cmd_boot_disk(const char *args) {
+    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
+    char directory[sizeof(selected_dir)];
+    const char *slash = strrchr(args, '/');
+    if (!slash || !slash[1] || (size_t)(slash - args) >= sizeof(directory)) {
+        printf("apple: expected /directory/disk.dsk\n");
+        return;
+    }
+    size_t n = slash - args;
+    if (!n) {
+        directory[0] = '/';
+        directory[1] = 0;
+    } else {
+        memcpy(directory, args, n);
+        directory[n] = 0;
+    }
+    FILINFO info;
+    if (f_stat(directory, &info) != FR_OK || !(info.fattrib & AM_DIR)) {
+        printf("apple: directory not found\n");
+        return;
+    }
+    int count = disk_scan_directory(directory);
+    int index = -1;
+    for (int i = 0; i < count; i++)
+        if (!strcasecmp(g_disk_list[i].filename, slash + 1)) {
+            index = i;
+            break;
+        }
+    if (index < 0) {
+        printf("apple: disk not found\n");
+        return;
+    }
+    video_core_paused = true;
+    __dmb();
+    while (video_core_iteration_in_progress) tight_loop_contents();
+    snprintf(selected_dir, sizeof(selected_dir), "%s", directory);
+    if (disk_load_image(0, index, false) == 0 &&
+        disk_mount_to_emulator(0, &g_mii, 6, 0, true, false) == 0) {
+        mii_reset(&g_mii, true);
+        uint8_t ignored = 0;
+        mii_mem_access(&g_mii, SWINTCXROMOFF, &ignored, true, true);
+        printf("apple: booting %s\n", args);
+    } else {
+        printf("apple: disk mount failed\n");
+    }
+    video_core_paused = false;
+}
+
+static void cmd_key(const char *args) {
+    if (!strcmp(args, "f11")) toggle_disk_ui();
+    else if (!strcmp(args, "f12")) toggle_settings_ui();
+    else {
+        uint8_t key = !strcmp(args, "up") ? 0x0b :
+                      !strcmp(args, "down") ? 0x0a :
+                      !strcmp(args, "left") ? 0x08 :
+                      !strcmp(args, "right") ? 0x15 :
+                      !strcmp(args, "enter") ? 0x0d :
+                      !strcmp(args, "escape") ? 0x1b :
+                      !strcmp(args, "space") ? ' ' : (uint8_t)args[0];
+        if (!key) { printf("apple: key required\n"); return; }
+        if (ui_visible()) ui_handle_key(key);
+        else mii_keypress(&g_mii, key);
+    }
+}
+
+static void cmd_upload(const char *args) {
+    if (upload_pending || strlen(args) >= sizeof(upload_request)) {
+        printf("UPLOAD ERROR busy or request too long\n");
+        return;
+    }
+    strcpy(upload_request, args);
+    upload_pending = true;
+}
+
+static void cmd_test80(const char *args) {
+    if (!strcmp(args, "off")) {
+        test80_mode = false;
+        mii_reset(&g_mii, true);
+        printf("apple: 80-column test ended\n");
+        return;
+    }
+    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
+    test80_mode = true;
+    uint8_t ignored = 0;
+    mii_mem_access(&g_mii, SW80COLON, &ignored, true, true);
+    mii_mem_access(&g_mii, SWTEXTON, &ignored, true, true);
+    for (unsigned row = 0; row < 24; row++) {
+        char text[81];
+        snprintf(text, sizeof(text), "%02u  80-COLUMN TEST  ABCDEFGHIJKLMNOPQRSTUVWXYZ  0123456789  "
+                 "THE QUICK BROWN FOX", row + 1);
+        size_t len = strlen(text);
+        uint16_t addr = 0x400 + (row & 7) * 0x80 + (row / 8) * 0x28;
+        for (unsigned col = 0; col < 80; col++) {
+            uint8_t c = (col < len ? text[col] : ' ') | 0x80;
+            mii_bank_poke(&g_mii.bank[(col & 1) ? MII_BANK_MAIN : MII_BANK_AUX_BASE],
+                          addr + col / 2, c);
+        }
+    }
+    printf("apple: 80-column test shown; apple-test80 off to reset\n");
+}
 
 static void cpu_calc_speed(
         uint32_t *out_khz,
@@ -100,18 +303,11 @@ void draw_string(uint8_t *fb, int fb_width, int x, int y, const char *str, uint8
 
 void mii_speaker_click(mii_speaker_t *speaker) {
     (void)speaker;
-#if defined(FEATURE_AUDIO_I2S) || defined(FEATURE_AUDIO_PWM)
     // Forward speaker clicks to I2S audio driver
     extern mii_t g_mii;
     if (mii_audio_i2s_is_init()) {
         mii_audio_speaker_click(g_mii.cpu.total_cycle);
     }
-#endif
-#ifdef FEATURE_AUDIO_PWM_BEEPER
-    static bool state = true;
-    pwm_set_gpio_level(BEEPER_PIN, state ? ((1 << 12) - 1) : 0);
-    state = !state;
-#endif
 }
 
 int mii_cpu_disasm_one(char *buf, size_t buflen, mii_cpu_t *cpu,
@@ -130,12 +326,6 @@ extern uint8_t mii_rom_iiee_video[4096];
 #define HDMI_WIDTH 320
 #define HDMI_HEIGHT 240
 
-#if PSRAM_MAX_FREQ_MHZ
-// PSRAM interface
-extern void psram_init(uint cs_pin);
-extern void psram_set_sram_mode(int enable);
-#endif
-
 // PS/2 keyboard interface
 #ifndef ENABLE_PS2_KEYBOARD
 #define ENABLE_PS2_KEYBOARD 1
@@ -144,48 +334,12 @@ extern void psram_set_sram_mode(int enable);
 #ifndef ENABLE_DEBUG_LOGS
 #define ENABLE_DEBUG_LOGS 0
 #endif
-extern void ps2kbd_init(void);
-extern void ps2kbd_tick(void);
-extern int ps2kbd_get_key(int* pressed, unsigned char* key);
-extern uint8_t ps2kbd_get_arrow_state(void);  // bits: 0=right, 1=left, 2=down, 3=up
-extern uint8_t ps2kbd_get_modifiers(void);
-extern bool ps2kbd_is_reset_combo(void);  // Ctrl+Alt+Delete pressed
 
 // Keyboard modifier bits (from hid_codes.h)
 #define KEYBOARD_MODIFIER_LEFTALT    (1 << 2)
 #define KEYBOARD_MODIFIER_RIGHTALT   (1 << 6)
 #define KEYBOARD_MODIFIER_LEFTCTRL   (1 << 0)
 #define KEYBOARD_MODIFIER_RIGHTCTRL  (1 << 4)
-
-// NES/SNES gamepad interface
-#include "nespad/nespad.h"
-
-// USB HID keyboard/gamepad interface
-#include "usbhid/usbhid_wrapper.h"
-
-#if PICO_RP2350
-// Flash timing configuration for overclocking
-#define FLASH_MAX_FREQ_MHZ 88
-
-static void __no_inline_not_in_flash_func(set_flash_timings)(int cpu_mhz) {
-    const int clock_hz = cpu_mhz * 1000000;
-    const int max_flash_freq = FLASH_MAX_FREQ_MHZ * 1000000;
-    
-    int divisor = (clock_hz + max_flash_freq - (max_flash_freq >> 4) - 1) / max_flash_freq;
-    if (divisor == 1 && clock_hz >= 166000000) {
-        divisor = 2;
-    }
-    
-    int rxdelay = divisor;
-    if (clock_hz / divisor > 100000000 && clock_hz >= 166000000) {
-        rxdelay += 1;
-    }
-    
-    qmi_hw->m[0].timing = 0x60007000 |
-                        rxdelay << QMI_M0_TIMING_RXDELAY_LSB |
-                        divisor << QMI_M0_TIMING_CLKDIV_LSB;
-}
-#endif
 
 // Global emulator state (non-static for access from mii_speaker_click stub)
 mii_t g_mii;
@@ -238,18 +392,19 @@ static void process_keyboard(void) {
 #if ENABLE_PS2_KEYBOARD
     while (ps2kbd_get_key(&pressed, &key)) {
         if (pressed) {
+            if (key == KEY_F12) {
+                toggle_settings_ui();
+                continue;
+            }
             // Check for F11 - disk selector toggle
             if (key == KEY_F11) {
-                do {
-                    __dmb();
-                } while(video_core_iteration_in_progress);
-                disk_ui_toggle();
+                toggle_disk_ui();
                 continue;
             }
             
             // If disk UI is visible, send keys to it
-            if (disk_ui_is_visible()) {
-                disk_ui_handle_key(key);
+            if (ui_visible()) {
+                ui_handle_key(key);
                 currently_held_key = key;
                 key_hold_frames = 0;
                 sleep_ms(33);
@@ -270,40 +425,6 @@ static void process_keyboard(void) {
     }
 #endif
     
-#ifdef USB_HID_ENABLED
-    // Process USB HID keyboard events (same logic as PS/2)
-    while (usbhid_wrapper_get_key(&pressed, &key)) {
-        if (pressed) {
-            // Check for F11 - disk selector toggle
-            if (key == KEY_F11) {
-                do {
-                    __dmb();
-                } while(video_core_iteration_in_progress);
-                disk_ui_toggle();
-                continue;
-            }
-            
-            // If disk UI is visible, send keys to it
-            if (disk_ui_is_visible()) {
-                disk_ui_handle_key(key);
-                currently_held_key = key;
-                key_hold_frames = 0;
-                sleep_ms(33);
-                continue;
-            }
-            
-            // Normal key - send to emulator and track as held
-            mii_keypress(&g_mii, key);
-            currently_held_key = key;
-            key_hold_frames = 0;
-        } else {
-            if (key == currently_held_key) {
-                currently_held_key = 0;
-                key_hold_frames = 0;
-            }
-        }
-    }
-#endif
     
     // Re-latch held key with proper repeat timing (like real Apple II keyboard)
     // Initial delay before repeat, then steady repeat rate
@@ -315,8 +436,8 @@ static void process_keyboard(void) {
             uint32_t frames_since_delay = key_hold_frames - KEY_REPEAT_INITIAL_DELAY;
             if ((frames_since_delay % KEY_REPEAT_RATE) == 0) {
                 // If disk UI is visible, repeat keys there
-                if (disk_ui_is_visible()) {
-                    disk_ui_handle_key(currently_held_key);
+                if (ui_visible()) {
+                    ui_handle_key(currently_held_key);
                     sleep_ms(33);
                 } else {
                     mii_bank_t *sw = &g_mii.bank[MII_BANK_SW];
@@ -345,51 +466,59 @@ void clear_held_key(void) {
 
 static __not_in_flash() void video_core_iteration(void) {
     video_core_iteration_in_progress = true;
-    mii_video_scale_to_hdmi(&g_mii.video, graphics_get_buffer());
+    __dmb();
+    if (video_core_paused) {
+        video_core_iteration_in_progress = false;
+        return;
+    }
+    uint8_t *buffer = apple_video_back_buffer();
+    if (!buffer) {
+        video_core_iteration_in_progress = false;
+        return;
+    }
+    uint32_t start = time_us_32();
+    mii_video_scale_to_hdmi(&g_mii.video, buffer);
+    apple_video_update_80(&g_mii);
     if (ps2kbd_is_show_speed()) {
         uint32_t khz, percent;
         cpu_calc_speed(&khz, &percent);
         char tmp[32];
         snprintf(tmp, sizeof(tmp), "CPU %4u kHz %3u%%", khz, percent);
-        memset(graphics_get_buffer(), 0, 320 * 8 / 2);
-        draw_string(graphics_get_buffer(), 320, 0, 8, tmp, 15);
+        memset(buffer, 0, 320 * 8 / 2);
+        draw_string(buffer, 320, 0, 8, tmp, 15);
     }
+    apple_video_present();
+    uint32_t elapsed = time_us_32() - start;
+    render_frames++;
+    render_total_us += elapsed;
+    if (elapsed > render_max_us) render_max_us = elapsed;
     video_core_iteration_in_progress = false;
 }
 
-#if defined(PICO_RP2350) || (defined(RAM_PAGES_PER_POOL) && defined(MAX_PAGES_PER_POOL) && (RAM_PAGES_PER_POOL == MAX_PAGES_PER_POOL))
-// Core 1 - Video rendering loop
-static __not_in_flash() void core1_main(void) {
-    MII_DEBUG_PRINTF("Core 1: Waiting for emulator ready...\n");
-    
-    // Wait for Core 0 to finish initialization
-    while (!g_emulator_ready) {
-        sleep_ms(10);
-    }
-	__dmb();          // Data Memory Barrier
-    
-    MII_DEBUG_PRINTF("Core 1: Starting video rendering\n");
-    
-    uint32_t last_frame = get_frame_count();
-    
-    while (1) {
-        sleep_ms(16);
-        if (!disk_ui_is_visible()) {
-            video_core_iteration();
-        }
-
-        // Wait until the swap has actually happened (vsync tick), then rotate buffers.
-        // This avoids writing into the buffer currently being scanned out.
-        uint32_t f;
-        do {
-            f = get_frame_count();
-            if (f != last_frame) break;
-            sleep_ms(1);
-        } while (1);
-        last_frame = f;
-    }
+void apple_video_capture_at_vblank(void) {
+    if (!g_emulator_ready || video_core_paused || ps2kbd_is_turbo())
+        return;
+    video_render_requested = true;
+    __dmb();
+    while (video_render_requested)
+        tight_loop_contents();
 }
-#endif
+
+void __not_in_flash_func(apple_video_idle)(void) {
+    static uint32_t last_frame;
+    if (video_render_requested && !video_core_paused && apple_video_back_buffer()) {
+        video_core_iteration();
+        __dmb();
+        video_render_requested = false;
+        return;
+    }
+    uint32_t frame = get_frame_count();
+    if (frame == last_frame || !g_emulator_ready)
+        return;
+    last_frame = frame;
+    if (!video_core_paused && (test80_mode || ps2kbd_is_turbo()))
+        video_core_iteration();
+}
 
 // Static ROM structure for character ROM (in case auto-registration fails)
 static mii_rom_t char_rom_fallback = {
@@ -444,50 +573,16 @@ static void load_char_rom(mii_t *mii, const uint8_t *rom, size_t len) {
     }
 }
 
-static void PWM_init_pin(uint8_t pinN, uint16_t max_lvl) {
-    pwm_config config = pwm_get_default_config();
-    gpio_set_function(pinN, GPIO_FUNC_PWM);
-    pwm_config_set_clkdiv(&config, 1.0);
-    pwm_config_set_wrap(&config, max_lvl); // MAX PWM value
-    pwm_init(pwm_gpio_to_slice_num(pinN), &config, true);
-}
-
 const uint32_t a2_cycles_per_second = 1023000;
 const uint32_t cycles_per_frame = 17030;  // 12480 visible + 4550 vblank
 
-#if defined(FEATURE_AUDIO_PWM)
-static bool __not_in_flash_func() timer_callback(repeating_timer_t *rt) {
-    // Update audio output - fills PWM DMA buffer
-    mii_audio_update(g_mii.cpu.total_cycle, a2_cycles_per_second);
-    return true;
-}
-#endif
 
 int main() {
-    // Overclock support: For speeds > 252 MHz, increase voltage first
-#if CPU_CLOCK_MHZ > 252
-    vreg_disable_voltage_limit();
-#if PICO_RP2040
-    hw_set_bits(&vreg_and_chip_reset_hw->vreg,
-                VREG_AND_CHIP_RESET_VREG_VSEL_BITS);
-#else
-    vreg_set_voltage(CPU_VOLTAGE);
-    set_flash_timings(CPU_CLOCK_MHZ);
-#endif
-    sleep_ms(100);
-#endif
-    
-// Set system clock
-#if PICO_RP2040
-    set_sys_clock_khz(CPU_CLOCK_MHZ * 1000, true);
-#else
-    if (!set_sys_clock_khz(CPU_CLOCK_MHZ * 1000, false)) {
-        set_sys_clock_khz(252 * 1000, true);
+    frank_init("frank-apple", APPLE_VERSION);
+    if (frank_psram_size() < 2 * BDSK_BYTES) {
+        printf("frank-apple requires PSRAM for disk caches\n");
+        while (true) tight_loop_contents();
     }
-#endif
-
-    // Initialize stdio (USB serial)
-    stdio_init_all();
     
 #ifdef PICO_DEFAULT_LED_PIN
     gpio_init(PICO_DEFAULT_LED_PIN);
@@ -510,27 +605,6 @@ int main() {
     MII_DEBUG_PRINTF("=================================\n");
     MII_DEBUG_PRINTF("System Clock: %lu MHz\n", clock_get_hz(clk_sys) / 1000000);
     
-#if PSRAM_MAX_FREQ_MHZ
-    // Initialize PSRAM
-    MII_DEBUG_PRINTF("Initializing PSRAM...\n");
-#if PICO_RP2350
-    uint psram_pin = get_psram_pin();
-    psram_init(psram_pin);
-    psram_set_sram_mode(0);  // Use PSRAM mode (not SRAM simulation)
-    MII_DEBUG_PRINTF("PSRAM initialized on CS pin %d\n", psram_pin);
-#endif    
-    // Test PSRAM read/write
-    volatile uint8_t *psram = (volatile uint8_t *)0x11000000;
-    psram[0] = 0xAB;
-    psram[1] = 0xCD;
-    psram[2] = 0xEF;
-    MII_DEBUG_PRINTF("PSRAM test: wrote AB CD EF, read %02X %02X %02X\n", 
-           psram[0], psram[1], psram[2]);
-    if (psram[0] != 0xAB || psram[1] != 0xCD || psram[2] != 0xEF) {
-        MII_DEBUG_PRINTF("ERROR: PSRAM read/write failed!\n");
-    }
-#endif
-    
     // IMPORTANT: Set buffer and resolution BEFORE graphics_init()
     // because DMA/IRQs start immediately and will read from the buffer
     graphics_set_res(HDMI_WIDTH, HDMI_HEIGHT);
@@ -551,32 +625,6 @@ int main() {
     // This gives the monitor time to lock onto the sync signal
     sleep_ms(500);
 
-    // Verify palette entry 15 was set
-    MII_DEBUG_PRINTF("Palette initialized, verifying...\n");
-    extern uint32_t conv_color[];
-    uint64_t *conv_color64 = (uint64_t *)conv_color;
-    MII_DEBUG_PRINTF("conv_color[15] = 0x%016llx 0x%016llx\n", conv_color64[30], conv_color64[31]);
-
-#ifndef PICO_RP2040 // for RP2350 only
-    // Display start screen after HDMI has stabilized
-    MII_DEBUG_PRINTF("Displaying start screen...\n");
-    uint32_t board_num_early = 1;  // Default to M1
-#ifdef BOARD_M2
-    board_num_early = 2;
-#endif
-    mii_startscreen_info_t screen_info_early = {
-        .title = "FRANK Apple",
-        .subtitle = "Apple IIe Emulator",
-        .version = "v1.00",
-        .cpu_mhz = CPU_CLOCK_MHZ,
-#if PSRAM_MAX_FREQ_MHZ
-        .psram_mhz = PSRAM_MAX_FREQ_MHZ,
-#endif
-        .board_variant = board_num_early,
-    };
-    mii_startscreen_show(&screen_info_early);
-#endif
-
     // Initialize PS/2 keyboard
     MII_DEBUG_PRINTF("Initializing PS/2 keyboard...\n");
 #if ENABLE_PS2_KEYBOARD
@@ -586,21 +634,7 @@ int main() {
     MII_DEBUG_PRINTF("PS/2 keyboard disabled\n");
 #endif
     
-    // Initialize NES/SNES gamepad
-    MII_DEBUG_PRINTF("Initializing NES gamepad...\n");
-    if (nespad_begin(clock_get_hz(clk_sys) / 1000, NESPAD_GPIO_CLK, NESPAD_GPIO_DATA, NESPAD_GPIO_LATCH)) {
-        MII_DEBUG_PRINTF("NES gamepad initialized (CLK=%d, DATA=%d, LATCH=%d)\n",
-               NESPAD_GPIO_CLK, NESPAD_GPIO_DATA, NESPAD_GPIO_LATCH);
-    } else {
-        MII_DEBUG_PRINTF("NES gamepad init failed\n");
-    }
-    
     // Initialize USB HID keyboard/gamepad (if enabled)
-#ifdef USB_HID_ENABLED
-    MII_DEBUG_PRINTF("Initializing USB HID Host...\n");
-    usbhid_wrapper_init();
-    MII_DEBUG_PRINTF("USB HID Host initialized\n");
-#endif
     
     // Initialize SD card and scan for disk images
     MII_DEBUG_PRINTF("Initializing SD card and disk images...\n");
@@ -609,6 +643,7 @@ int main() {
     } else {
         MII_DEBUG_PRINTF("SD card not available (will run without disks)\n");
     }
+    settings_init();
     
     // Initialize the Apple IIe emulator
     MII_DEBUG_PRINTF("Initializing Apple IIe emulator...\n");
@@ -704,26 +739,28 @@ int main() {
     
     // Display start screen with system information
     MII_DEBUG_PRINTF("Displaying start screen...\n");
-    uint32_t board_num = 1;  // Default to M1
-#ifdef BOARD_M2
-    board_num = 2;
-#endif
 
 #if PSRAM_MAX_FREQ_MHZ
-    uint32_t bs = butter_psram_size();
+    uint32_t bs = frank_psram_size();
 #endif
     mii_startscreen_info_t screen_info = {
         .title = "FRANK Apple",
         .subtitle = "Apple IIe Emulator",
-        .version = "v1.00",
-        .cpu_mhz = CPU_CLOCK_MHZ,
+        .version = "V" APPLE_VERSION,
+        .cpu_mhz = clock_get_hz(clk_sys) / 1000000,
 #if PSRAM_MAX_FREQ_MHZ
-        .psram_mhz = PSRAM_MAX_FREQ_MHZ,
+        .psram_mhz = clock_get_hz(clk_sys) / 1000000 /
+            ((qmi_hw->m[1].timing & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB),
         .psram_sz = bs,
+        .flash_mhz = clock_get_hz(clk_sys) / 1000000 /
+            ((qmi_hw->m[0].timing & QMI_M0_TIMING_CLKDIV_BITS) >> QMI_M0_TIMING_CLKDIV_LSB),
 #endif
-        .board_variant = board_num,
+        .board = FRANK_BOARD_ID,
     };
     mii_startscreen_show(&screen_info);
+    apple_video_clear();
+    init_palette();
+    apple_video_commit_palette();
 
     // Let ROM boot naturally
     MII_DEBUG_PRINTF("Running ROM boot sequence (1M cycles)...\n");
@@ -738,35 +775,22 @@ int main() {
     // Signal that emulator is ready for Core 1 BEFORE launching it
     g_emulator_ready = true;
     
-    // Launch video rendering on core 1
-#if defined(PICO_RP2350) || (defined(RAM_PAGES_PER_POOL) && defined(MAX_PAGES_PER_POOL) && (RAM_PAGES_PER_POOL == MAX_PAGES_PER_POOL))
-    MII_DEBUG_PRINTF("Starting video rendering on core 1...\n");
-    multicore_launch_core1(core1_main);
-    MII_DEBUG_PRINTF("Core 1 launched\n");
-#endif
-    
-#if defined(FEATURE_AUDIO_I2S) || defined(FEATURE_AUDIO_PWM)
-    // Initialize I2S audio
-    MII_DEBUG_PRINTF("Initializing I2S audio...\n");
-    if (mii_audio_i2s_init()) {
-        MII_DEBUG_PRINTF("I2S audio initialized (DATA=%d, CLK=%d/%d, %d Hz)\n",
-               I2S_DATA_PIN, I2S_CLOCK_PIN_BASE, I2S_CLOCK_PIN_BASE + 1, MII_I2S_SAMPLE_RATE);
-    } else {
-        MII_DEBUG_PRINTF("I2S audio initialization failed\n");
-    }
-#endif
-#if defined(FEATURE_AUDIO_PWM)
-    // negative timeout means exact delay (rather than delay between callbacks)
-    static repeating_timer_t timer;
-    add_repeating_timer_us(-1000000 / PWM_AUDIO_RATE, timer_callback, NULL, &timer);
-#endif
-#ifdef FEATURE_AUDIO_PWM_BEEPER
-    PWM_init_pin(BEEPER_PIN, (1 << 12) - 1);
-#endif
+    if (!mii_audio_i2s_init())
+        printf("apple: no sound output\n");
 
     MII_DEBUG_PRINTF("Starting emulation on core 0...\n");
     MII_DEBUG_PRINTF("Initial PC: $%04X\n", g_mii.cpu.PC);
     MII_DEBUG_PRINTF("=================================\n\n");
+    frank_console_add("apple-perf", cmd_perf, "Apple II frame timing");
+    frank_console_add("apple-perf-reset", cmd_perf_reset, "reset frame timing");
+    frank_console_add("apple-files", cmd_files, "list an SD directory");
+    frank_console_add("apple-boot", cmd_boot_disk, "boot a disk image");
+    frank_console_add("apple-key", cmd_key, "send a key to the emulator or UI");
+    frank_console_add("apple-test80", cmd_test80, "show 80-column diagnostic text");
+    frank_console_add("upload", cmd_upload, "SIZE CRC32 /PATH: upload to SD");
+    cmd_perf_reset("");
+    frank_boot_ok();
+    frank_watchdog_start(10000);
     
     // Main emulation loop on core 0
     // Apple II runs at ~1.023 MHz = 1,023,000 cycles/second.
@@ -786,6 +810,13 @@ int main() {
     int last_fb_nonzero = -1;
     
     while (1) {
+        frank_watchdog_feed();
+        frank_crumb_tick();
+        frank_console_poll(NULL, NULL);
+        if (upload_pending) {
+            upload_pending = false;
+            apple_console_upload(upload_request);
+        }
         uint32_t frame_start = time_us_32();
         uint64_t cycles_before = 0;
         uint64_t cycles_after  = 0;
@@ -796,19 +827,12 @@ int main() {
         ps2kbd_tick();
 #endif
         
-#ifdef USB_HID_ENABLED
-        // Poll USB HID devices
-        usbhid_wrapper_poll();
-#endif
         
         // Check for Ctrl+Alt+Delete reset combo
         static bool reset_combo_active = false;
         bool reset_combo = false;
     #if ENABLE_PS2_KEYBOARD
         reset_combo |= ps2kbd_is_reset_combo();
-    #endif
-    #ifdef USB_HID_ENABLED
-        reset_combo |= usbhid_wrapper_is_reset_combo();
     #endif
         if (reset_combo) {
             if (!reset_combo_active) {
@@ -823,13 +847,7 @@ int main() {
         process_keyboard();
         
         // Poll NES gamepad and update Apple II buttons
-        nespad_read();
-        
-        // Merge USB gamepad state with NES gamepad state
-        uint32_t combined_gamepad_state = nespad_state;
-#ifdef USB_HID_ENABLED
-        combined_gamepad_state |= usbhid_wrapper_get_gamepad_state();
-#endif
+        uint32_t combined_gamepad_state = apple_input_pad();
         
         {
             // Track previous gamepad state for edge detection
@@ -859,36 +877,33 @@ int main() {
             
             // SELECT button toggles disk UI (like F11)
             if (gamepad_pressed & DPAD_SELECT) {
-                do {
-                    __dmb();
-                } while(video_core_iteration_in_progress);
-                disk_ui_toggle();
+                toggle_disk_ui();
             }
             
             // If disk UI is visible, handle gamepad navigation
-            if (disk_ui_is_visible()) {
+            if (ui_visible()) {
                 // Track which D-pad direction is held for repeat
                 uint32_t dpad_mask = DPAD_UP | DPAD_DOWN | DPAD_LEFT | DPAD_RIGHT;
                 uint32_t dpad_held = combined_gamepad_state & dpad_mask;
                 
                 // Handle initial press
                 if (gamepad_pressed & DPAD_UP) {
-                    disk_ui_handle_key(0x0B);
+                    ui_handle_key(0x0B);
                     gamepad_held_button = DPAD_UP;
                     gamepad_hold_frames = 0;
                 }
                 if (gamepad_pressed & DPAD_DOWN) {
-                    disk_ui_handle_key(0x0A);
+                    ui_handle_key(0x0A);
                     gamepad_held_button = DPAD_DOWN;
                     gamepad_hold_frames = 0;
                 }
                 if (gamepad_pressed & DPAD_LEFT) {
-                    disk_ui_handle_key(0x08);
+                    ui_handle_key(0x08);
                     gamepad_held_button = DPAD_LEFT;
                     gamepad_hold_frames = 0;
                 }
                 if (gamepad_pressed & DPAD_RIGHT) {
-                    disk_ui_handle_key(0x15);
+                    ui_handle_key(0x15);
                     gamepad_held_button = DPAD_RIGHT;
                     gamepad_hold_frames = 0;
                 }
@@ -899,10 +914,10 @@ int main() {
                     if (gamepad_hold_frames > GAMEPAD_REPEAT_INITIAL) {
                         uint32_t since_delay = gamepad_hold_frames - GAMEPAD_REPEAT_INITIAL;
                         if ((since_delay % GAMEPAD_REPEAT_RATE) == 0) {
-                            if (gamepad_held_button == DPAD_UP) disk_ui_handle_key(0x0B);
-                            else if (gamepad_held_button == DPAD_DOWN) disk_ui_handle_key(0x0A);
-                            else if (gamepad_held_button == DPAD_LEFT) disk_ui_handle_key(0x08);
-                            else if (gamepad_held_button == DPAD_RIGHT) disk_ui_handle_key(0x15);
+                            if (gamepad_held_button == DPAD_UP) ui_handle_key(0x0B);
+                            else if (gamepad_held_button == DPAD_DOWN) ui_handle_key(0x0A);
+                            else if (gamepad_held_button == DPAD_LEFT) ui_handle_key(0x08);
+                            else if (gamepad_held_button == DPAD_RIGHT) ui_handle_key(0x15);
                         }
                     }
                 } else {
@@ -912,11 +927,11 @@ int main() {
                 
                 // A button = Enter (select) - no repeat
                 if (gamepad_pressed & DPAD_A) {
-                    disk_ui_handle_key(0x0D);
+                    ui_handle_key(0x0D);
                 }
                 // B button = Escape (cancel/back) - no repeat
                 if (gamepad_pressed & DPAD_B) {
-                    disk_ui_handle_key(0x1B);
+                    ui_handle_key(0x1B);
                 }
                 
                 // Don't update joystick/buttons while in UI
@@ -935,9 +950,6 @@ int main() {
 #if ENABLE_PS2_KEYBOARD
             mods |= ps2kbd_get_modifiers();
             combined_gamepad_state |= ps2kbd_get_numpad_state();
-#endif
-#ifdef USB_HID_ENABLED
-            mods |= usbhid_wrapper_get_modifiers();
 #endif
             uint8_t btn0 = (combined_gamepad_state & DPAD_A) ? 0x80 : 0x00;
             uint8_t btn1 = (combined_gamepad_state & DPAD_B) ? 0x80 : 0x00;
@@ -1002,7 +1014,17 @@ int main() {
         // Track disk UI state changes for debugging
         static bool disk_ui_was_visible = false;
         static int debug_frames = 0;
-        bool disk_ui_now = disk_ui_is_visible();
+        bool disk_ui_now = ui_visible();
+        if (!disk_ui_now && apple_video_ui_active()) {
+            apple_video_ui_close();
+            mii_video_scale_to_hdmi(&g_mii.video, apple_video_front_buffer());
+            apple_video_update_80(&g_mii);
+            apple_video_ui_closed();
+        }
+        if (!disk_ui_now && video_core_paused) {
+            __dmb();
+            video_core_paused = false;
+        }
         
         if (disk_ui_was_visible && !disk_ui_now) {
             // UI just closed - debug first 60 frames (1 second)
@@ -1013,8 +1035,21 @@ int main() {
 
         __dmb();
         if (disk_ui_now && !video_core_iteration_in_progress) {
-            disk_ui_render(graphics_get_buffer(), HDMI_WIDTH, HDMI_HEIGHT);
-        } else {
+            bool redraw = settings_visible() ? settings_needs_redraw() : disk_ui_needs_redraw();
+            int width, height;
+            uint8_t *buffer = redraw ? apple_video_ui_buffer(&width, &height) : NULL;
+            if (buffer) {
+                /* start at the top of a frame: drawing outruns the scan-out */
+                uint32_t frame = get_frame_count();
+                while (get_frame_count() == frame)
+                    tight_loop_contents();
+                if (settings_visible())
+                    settings_render(buffer, width, height);
+                else
+                    disk_ui_render(buffer, width, height);
+                apple_video_ui_shown();
+            }
+        } else if (!disk_ui_now && !test80_mode) {
             // Run CPU for one frame worth of cycles.
             // VBL timing is now handled by mii_video_vbl_timer_cb which toggles
             // SWVBL at the proper cycle counts during execution. This allows
@@ -1049,10 +1084,8 @@ int main() {
             video_core_iteration();
 #endif
 
-            #if defined(FEATURE_AUDIO_I2S)
                 // Update audio output - fills I2S buffers
                 mii_audio_update(cycles_after, a2_cycles_per_second);
-            #endif
             // Video mode change detection - only print when mode changes
             if ((frame_count % 60) == 0) {
                 uint32_t sw = g_mii.sw_state;
@@ -1085,6 +1118,11 @@ int main() {
         total_emu_time += (frame_end - frame_start);
 
         if (cpu_ran) {
+            uint32_t work_us = frame_end - frame_start;
+            perf_frames++;
+            perf_work_us += work_us;
+            if (work_us > perf_max_us) perf_max_us = work_us;
+            if (work_us > target_frame_us) perf_slow_frames++;
             // Throttle to real time so the emulator doesn't run too fast.
             next_frame_deadline += target_frame_us;
             int32_t wait = (int32_t)(next_frame_deadline - frame_end);

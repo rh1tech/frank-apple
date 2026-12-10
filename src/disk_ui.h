@@ -19,6 +19,7 @@ typedef enum {
     DISK_UI_SELECT_DRIVE,   // Selecting which drive (1 or 2)
     DISK_UI_SELECT_FILE,    // Selecting disk image file
     DISK_UI_SELECT_ACTION,  // Selecting action: Boot, Insert, or Cancel
+    DISK_UI_CONFIRM_DELETE,
     DISK_UI_LOADING,        // Loading disk from SD card
 } disk_ui_state_t;
 

@@ -4,8 +4,6 @@ build/
 # Release
 release/
 
-# Third party dependencies
-third_party/
 
 # IDE
 .vscode/
@@ -15,4 +13,3 @@ third_party/
 
 # macOS
 .DS_Store
-bin/

@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2024-2025 Mikhail Matveev <xtreme@rh1.tech>
+Copyright (c) 2025-2026 Mikhail Matveev <xtreme@rh1.tech>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -36,28 +36,18 @@ This project incorporates code from the following projects:
    Reference implementation for Apple II emulation
    License: CC BY-SA 4.0 (Creative Commons Attribution-ShareAlike)
 
-3. pico-extras (https://github.com/raspberrypi/pico-extras)
-   Copyright (c) 2020-2023 Raspberry Pi (Trading) Ltd.
-   Audio I2S and additional Pico SDK functionality
-   License: BSD 3-Clause
+3. frank-sdk (https://github.com/rh1tech/frank-sdk), a git submodule
+   Copyright (c) 2026 Mikhail Matveev
+   Board support: video, audio, storage, input, PSRAM; it carries further
+   third-party drivers, each listed in its own LICENSE and docs/licence-audit.md
+   License: MIT
 
-4. FatFs (http://elm-chan.org/fsw/ff/)
+4. FatFs (http://elm-chan.org/fsw/ff/), through frank-sdk
    Copyright (c) 2022 ChaN
    Generic FAT Filesystem Module
    License: FatFs License (BSD-style)
 
-5. MurmDoom Hardware Drivers
-   Copyright (c) 2024-2025 Mikhail Matveev
-   HDMI, PSRAM, PS/2, USB HID drivers for RP2350
-   License: GNU GPL v2
-
 The full text of the MIT license is provided above.
-
-For the GNU GPL v2 license, see:
-https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
 
 For the CC BY-SA 4.0 license, see:
 https://creativecommons.org/licenses/by-sa/4.0/
-
-For the BSD 3-Clause license, see:
-https://opensource.org/licenses/BSD-3-Clause
