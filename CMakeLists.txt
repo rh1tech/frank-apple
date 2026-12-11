@@ -7,7 +7,9 @@ string(TOUPPER "${FRANK_BOARD}" FRANK_BOARD)
 # host (M1, M2, PC, NA, NB, OL) it stays the keyboard and gamepad host: no
 # console on M1/M2/PC (their UART pins are the PS/2 mouse's), the UART on
 # NA/NB/OL. -DFRANK_CONSOLE=usb gives a bench build (no USB input then).
-# Z0, FN, FZ, AF keep frank-sdk's choice: the console on the native port,
+# Z0, FN, FZ, AF keep frank-sdk's choice: on Z0 both USB ports are hosts and
+# there is no console (-DFRANK_CONSOLE=usb: the console on the native port,
+# the keyboard on PIO-USB); on FN, FZ and AF the console on the native port,
 # the keyboard on PIO-USB.
 if(NOT DEFINED FRANK_CONSOLE)
     if(FRANK_BOARD MATCHES "^(M1|M2|PC)$")

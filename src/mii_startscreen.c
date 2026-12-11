@@ -3,6 +3,7 @@
  */
 #include "mii_startscreen.h"
 #include "apple_io.h"
+#include "settings_ui.h"
 #include "frank/input.h"
 #include "frank/platform.h"
 #include "pico/stdlib.h"
@@ -18,6 +19,8 @@
 #define CURSOR 4
 #define TYPE_DELAY_US 10000u
 #define SCREEN_TIME_US 10000000u
+#define HID_DELETE 0x4C      /* Delete, and the keypad's Del (. without Num Lock) */
+#define HID_KP_DELETE 0x63
 
 extern const uint8_t mii_rom_iiee_video[4096];
 extern void apple_video_commit_palette(void);
@@ -101,12 +104,29 @@ int mii_startscreen_show(mii_startscreen_info_t *info)
     int cursor_x = lines[0].x, cursor_y = lines[0].y;
     bool cursor_visible = true;
     cursor(buffer, cursor_x, cursor_y, true);
+    /* DEL held while the board starts, or pressed while this screen is up:
+     * DVI for this boot. Watched for as long as the screen is up, so a USB
+     * keyboard that enumerates late (behind a hub) still counts; a wireless
+     * one's press made before its receiver was up is lost, so a press later
+     * counts too. The picture changes over within a frame. DEL does not end
+     * the screen. */
+    bool dvi = false, del_down = false;
     while (time_us_32() - start < SCREEN_TIME_US) {
         frank_watchdog_feed();
         frank_input_poll();
+        if (!dvi && (del_down || frank_input_key_held(HID_DELETE) || frank_input_key_held(HID_KP_DELETE))) {
+            dvi = true;
+            settings_force_dvi();
+            static const char note[] = "DEL: DVI MODE THIS BOOT";
+            for (int i = 0; note[i]; i++) glyph(buffer, 24 + i * 8, 203, 1, note[i]);
+        }
         frank_key_t event;
-        while (frank_input_key(&event))
-            if (event.down) return 0;
+        while (frank_input_key(&event)) {
+            if (event.key == HID_DELETE || event.key == HID_KP_DELETE)
+                del_down |= event.down;
+            else if (event.down)
+                return 0;
+        }
         uint32_t now = time_us_32();
         if (row < sizeof(lines) / sizeof(lines[0]) && (int32_t)(now - next) >= 0) {
             terminal_line_t *current = &lines[row];

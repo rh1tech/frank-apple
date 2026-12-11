@@ -4,8 +4,10 @@
 # Usage: ./release.sh
 # The version comes from src/version.h. Output:
 #   release/frank_apple_<board>_<video>_<MHz>_<A_BB>.uf2
-# HDMI and DVI on every board, VGA on M1, M2 and PC, each at 252 and 504 MHz;
-# composite on M2 at 504 MHz. 378 MHz is a setting (F12), not an image.
+# HDMI on every board, VGA on M1, M2 and PC, each at 252 and 504 MHz;
+# composite on M2 at 504 MHz. 378 MHz is a setting (F12), not an image. No DVI
+# images: the HDMI image is plain DVI by default (and with DEL held at power-on);
+# ./build.sh --video dvi still makes one.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +17,7 @@ tag="${version/./_}"
 
 configs=()
 for mhz in 252 504; do
-    for board in M1 M2 NA NB FZ FN Z0 PC AF OL; do configs+=("$board hdmi $mhz" "$board dvi $mhz"); done
+    for board in M1 M2 NA NB FZ FN Z0 PC AF OL; do configs+=("$board hdmi $mhz"); done
     configs+=("M1 vga $mhz" "M2 vga $mhz" "PC vga $mhz")
 done
 configs+=("M2 composite 504")

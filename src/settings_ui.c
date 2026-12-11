@@ -21,7 +21,10 @@ extern mii_t g_mii;
 static bool visible;
 static bool dirty;
 enum { ITEM_OUTPUT, ITEM_VOLUME, ITEM_CLOCK, ITEM_SAVE, ITEM_RESET, ITEM_COUNT };
-static int selected, output = FRANK_AUDIO_HDMI, volume = 16;
+/* Auto by default: I2S or PWM where the board has them, so the picture is
+ * plain DVI (frank_audio: HDMI only while the sound is on HDMI) until HDMI
+ * sound is chosen; HDMI on a board with no other output (FN) */
+static int selected, output = FRANK_AUDIO_AUTO, volume = 16;
 static int cpu_cfg;          /* the saved clock in MHz, 0: the image's own (FRANK_CPU_MHZ) */
 static int cpu_pick;         /* the clock chosen in the menu, not yet applied */
 static bool clock_try;       /* the saved clock is being tried this boot */
@@ -45,7 +48,7 @@ bool settings_output_available(int out)
 }
 
 /* The clocks this build can run: 640x480 wants a multiple of 126 MHz, PIO
- * HDMI and DVI (murm) a multiple of 252, composite 504, and PIO-USB a
+ * HDMI and murm's DVI a multiple of 252, composite 504, and PIO-USB a
  * multiple of 12 (378 is not one). */
 static bool clock_fits(int mhz)
 {
@@ -66,6 +69,17 @@ static bool clock_fits(int mhz)
 static int running_mhz(void) { return (int)(clock_get_hz(clk_sys) / 1000000); }
 
 int settings_audio_output(void) { return output; }
+
+/* For a monitor that shows nothing of the HDMI picture: DVI until the next
+ * boot (murm386's DEL, DnCraptor). HDMI sound is then not offered; a saved
+ * HDMI output plays through Auto this boot and stays saved as it was. */
+void settings_force_dvi(void)
+{
+    frank_video_force_dvi();
+    if (output == FRANK_AUDIO_HDMI)
+        output = FRANK_AUDIO_AUTO;
+    printf("settings: DEL held at power-on: DVI this boot\n");
+}
 int settings_volume(void) { return volume; }
 bool settings_visible(void) { return visible; }
 
@@ -87,8 +101,6 @@ void settings_toggle(void) { visible = !visible; dirty = visible; status[0] = 0;
 
 void settings_init(void)
 {
-    if (!settings_output_available(FRANK_AUDIO_HDMI))
-        output = FRANK_AUDIO_AUTO;
     FIL file;
     if (f_open(&file, "/apple/frank-apple.cfg", FA_READ) != FR_OK)
         return;

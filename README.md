@@ -50,16 +50,21 @@ Every board needs 8 MB of PSRAM, because the disk caches live there. RP2040
 boards and boards without PSRAM are not supported.
 
 On M1, M2, PC, NA, NB and OL the native USB port is the keyboard and gamepad
-host. On FZ, FN, Z0 and AF the keyboard goes on the PIO-USB port.
+host. On FZ, FN and AF the keyboard goes on the PIO-USB port; on Z0 both USB-C
+sockets take a keyboard, a hub or a gamepad.
 
 ## Installing
 
 1. Download the UF2 for your board and video output from the
    [releases](https://github.com/rh1tech/frank-apple/releases). The files are
    named `frank_apple_<board>_<video>_<MHz>_<version>.uf2`. The video is
-   `hdmi`, `dvi` (plain DVI for monitors that refuse HDMI; no sound over the
-   cable), `vga` or `composite`. Each comes at 252 MHz and at 504 MHz
-   (overclocked); composite is 504 MHz only.
+   `hdmi`, `vga` or `composite`. Each comes at 252 MHz and at 504 MHz
+   (overclocked); composite is 504 MHz only. The `hdmi` image sends plain DVI
+   while the sound output is not HDMI, which is the default (Auto):
+   choosing HDMI sound in the settings (F12) turns the HDMI link on. For a
+   monitor that shows nothing of the HDMI picture, hold DEL while the board
+   starts (a wireless keyboard: press it again a second later): that boot is
+   plain DVI.
 2. Hold BOOTSEL, plug the board in and copy the UF2 to the RP2350 drive, or run
    `picotool load -f FILE.uf2`.
 3. Format an SD card as FAT32 and put disk images in `/apple`.

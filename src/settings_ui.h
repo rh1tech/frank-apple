@@ -12,4 +12,6 @@ int settings_audio_output(void);
 bool settings_output_available(int out);
 int settings_volume(void);
 bool settings_boot_clock(void);
+/* DEL held at power-on: DVI for this boot, the sound off HDMI (not saved) */
+void settings_force_dvi(void);
 void settings_boot_ok(void);

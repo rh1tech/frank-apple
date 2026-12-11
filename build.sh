@@ -2,12 +2,12 @@
 # Build FRANK Apple for one frank-sdk board and video output.
 #
 # Usage: ./build.sh [--board ID] [--video hdmi|dvi|vga|composite] [--console none|uart|usb]
-#                   [--host native|pio|none] [--cpu MHz]
+#                   [--host native|pio|both|none] [--cpu MHz]
 #   --board    M1 M2 NA NB FZ FN Z0 PC AF OL (default M2)
-#   --video    hdmi (every board), dvi (plain DVI over PIO for older monitors,
-#              no HDMI sound), vga (M1, M2, PC), composite (M2, 504 MHz)
+#   --video    hdmi (every board), dvi (the HDMI driver in plain DVI, for older
+#              monitors; no HDMI sound), vga (M1, M2, PC), composite (M2, 504 MHz)
 #   --console  the board's default unless given (see CMakeLists.txt)
-#   --host     the board's default unless given
+#   --host     native, pio, both or none; the board's default unless given
 #   --cpu      clk_sys in MHz: 252 (default) or 504; composite always 504
 set -euo pipefail
 
@@ -46,7 +46,7 @@ case "$video" in
     *) echo "Invalid video output: $video" >&2; exit 1 ;;
 esac
 [[ -z "$console" || "$console" =~ ^(none|uart|usb)$ ]] || { echo "Invalid console" >&2; exit 1; }
-[[ -z "$host" || "$host" =~ ^(native|pio|none)$ ]] || { echo "Invalid USB host" >&2; exit 1; }
+[[ -z "$host" || "$host" =~ ^(native|pio|both|none)$ ]] || { echo "Invalid USB host" >&2; exit 1; }
 [[ "$cpu" =~ ^[0-9]+$ ]] || { echo "Invalid CPU clock" >&2; exit 1; }
 
 board_lc="$(printf '%s' "$board" | tr '[:upper:]' '[:lower:]')"
@@ -54,7 +54,7 @@ build="$root/build/${board_lc}-${video}-${console:-default}-${host:-default}-${c
 out="$video"
 [[ "$video" == dvi ]] && out=hdmi
 args=(-DFRANK_BOARD="$board" -DFRANK_VIDEO_OUT="$out" -DAPPLE_CPU_MHZ="$cpu" -DCMAKE_BUILD_TYPE=Release)
-[[ "$video" == dvi ]] && args+=(-DFRANK_HDMI_BACKEND=murm)
+[[ "$video" == dvi ]] && args+=(-DFRANK_HDMI_DVI=ON)
 [[ -n "$console" ]] && args+=(-DFRANK_CONSOLE="$console")
 [[ -n "$host" ]] && args+=(-DFRANK_USB_HOST="$host")
 cmake -S "$root" -B "$build" "${args[@]}"

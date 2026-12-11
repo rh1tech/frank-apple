@@ -1,3 +1,3 @@
 #pragma once
 
-#define APPLE_VERSION "2.01"
+#define APPLE_VERSION "2.02"
