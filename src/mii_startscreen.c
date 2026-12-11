@@ -117,7 +117,7 @@ int mii_startscreen_show(mii_startscreen_info_t *info)
         if (!dvi && (del_down || frank_input_key_held(HID_DELETE) || frank_input_key_held(HID_KP_DELETE))) {
             dvi = true;
             settings_force_dvi();
-            static const char note[] = "DEL: DVI MODE THIS BOOT";
+            static const char note[] = "DEL: DVI MODE, SOUND ON AUTO";
             for (int i = 0; note[i]; i++) glyph(buffer, 24 + i * 8, 203, 1, note[i]);
         }
         frank_key_t event;

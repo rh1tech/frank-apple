@@ -70,15 +70,19 @@ static int running_mhz(void) { return (int)(clock_get_hz(clk_sys) / 1000000); }
 
 int settings_audio_output(void) { return output; }
 
-/* For a monitor that shows nothing of the HDMI picture: DVI until the next
- * boot (murm386's DEL, DnCraptor). HDMI sound is then not offered; a saved
- * HDMI output plays through Auto this boot and stays saved as it was. */
+static FRESULT write_settings(bool trying);
+
+/* For a monitor that shows nothing of the HDMI picture: DVI (murm386's DEL,
+ * DnCraptor). HDMI sound is then not offered; a saved HDMI output goes back
+ * to Auto, saved, so the next boots start in DVI too. */
 void settings_force_dvi(void)
 {
     frank_video_force_dvi();
-    if (output == FRANK_AUDIO_HDMI)
+    if (output == FRANK_AUDIO_HDMI) {
         output = FRANK_AUDIO_AUTO;
-    printf("settings: DEL held at power-on: DVI this boot\n");
+        write_settings(clock_try);   /* a clock on trial keeps its mark */
+    }
+    printf("settings: DEL held at power-on: DVI, the sound on Auto\n");
 }
 int settings_volume(void) { return volume; }
 bool settings_visible(void) { return visible; }
