@@ -74,6 +74,7 @@ typedef struct bdsk_track_desc {
 // Global state
 extern disk_entry_t* g_disk_list;
 extern int g_disk_count;
+extern int g_disk2_slot;                 // The Disk II card's slot
 extern loaded_disk_t g_loaded_disks[2];  // Drive 1 and Drive 2
 
 // Initialize SD card and scan for disk images
@@ -89,7 +90,10 @@ int disk_scan_directory(const char* __restrict path);
 // index: index into g_disk_list
 // Returns 0 on success, -1 on error
 int disk_load_image(int drive, int index, bool write);
+// The same by the image's path; -1 when it is not a disk image
+int disk_select_path(int drive, const char *file, bool write);
 bool disk_image_in_use(const char *directory, const char *filename, int except_drive);
+bool disk_path_in_use(const char *directory, const char *filename);
 
 // Unload a disk image (clears selection)
 void disk_unload_image(int drive);
@@ -113,5 +117,8 @@ int disk_mount_to_emulator(int drive, struct mii_t *mii, int slot, int preserve_
 // mii: pointer to the emulator instance
 // slot: slot number where disk2 card is installed (usually 6)
 int disk_eject_from_emulator(int drive, struct mii_t *mii, int slot);
+
+// Writes what the Apple wrote to the disks and is not on the card yet
+void disk_flush(struct mii_t *mii);
 
 #endif // DISK_LOADER_H

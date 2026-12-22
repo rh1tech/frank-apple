@@ -43,6 +43,7 @@ uint8_t drive0_cache[BDSK_BYTES];
 #endif
 
 int g_disk_count = 0;
+int g_disk2_slot = 6;   // slot of the Disk II card
 loaded_disk_t g_loaded_disks[2] = {0};
 static loaded_disk_t g_selected_disks[2];
 extern const uint8_t noize[MII_FLOPPY_MAX_TRACK_SIZE];
@@ -678,17 +679,6 @@ ok:
     return 0;
 }
 
-bool disk_bdsk_exists2(const char *filename) {
-    FILINFO fno;
-    const char *dot = strrchr(filename, '.');
-    bool is_bdsk = (dot && strcasecmp(dot, ".bdsk") == 0);
-    if (is_bdsk) {
-        return false;
-    }
-    snprintf(path, sizeof(path), "%s/%s.bdsk", selected_dir, filename);
-    return f_stat(path, &fno) == FR_OK;
-}
-
 static bool disk_bdsk_exists(const char *directory, const char *filename) {
     FILINFO fno;
     const char *dot = strrchr(filename, '.');
@@ -905,6 +895,47 @@ int disk_load_image(int drive, int index, bool write) {
     return 0;
 }
 
+// Select a disk image by its path, as the menus have it
+int disk_select_path(int drive, const char *file, bool write) {
+    const char *slash = strrchr(file, '/');
+    if (drive < 0 || drive > 1 || !slash || !slash[1] || (size_t)(slash - file) >= sizeof(selected_dir))
+        return -1;
+
+    FILINFO fno;
+    if (f_stat(file, &fno) != FR_OK || (fno.fattrib & AM_DIR))
+        return -1;
+    const char *name = disk_select_name(&fno);
+    disk_type_t type = disk_get_type(fno.fname);
+    if (!name || type == DISK_TYPE_UNKNOWN)
+        return -1;
+
+    loaded_disk_t *disk = &g_selected_disks[drive];
+    memset(disk, 0, sizeof(*disk));
+    disk->size = fno.fsize;
+    disk->type = type;
+    snprintf(disk->filename, sizeof(disk->filename), "%s", name);
+    snprintf(disk->directory, sizeof(disk->directory), "%.*s",
+             slash == file ? 1 : (int)(slash - file), file);
+    disk->loaded = true;
+    disk->write_back = write;
+    printf("Selected %s for drive %d (%lu bytes)\n", disk->filename, drive + 1, (unsigned long)disk->size);
+    return 0;
+}
+
+// The menus' file, by the name a drive knows it by
+bool disk_path_in_use(const char *directory, const char *filename)
+{
+    if (disk_image_in_use(directory, filename, -1))
+        return true;
+    char file[300];
+    FILINFO fno;
+    snprintf(file, sizeof(file), "%s/%s", strcmp(directory, "/") ? directory : "", filename);
+    if (f_stat(file, &fno) != FR_OK)
+        return false;
+    const char *name = disk_select_name(&fno);
+    return name && disk_image_in_use(directory, name, -1);
+}
+
 // Unload a disk image
 void disk_unload_image(int drive) {
     if (drive < 0 || drive > 1) return;
@@ -1119,8 +1150,6 @@ fail:
     return -1;
 }
 
-extern int g_disk2_slot; // slot for Disk II
-
 int disk_reload_track(uint8_t drive, uint8_t track_id, mii_t* mii) {
     if (drive >= 2 || track_id >= DSK_TRACKS)
         return -1;
@@ -1268,4 +1297,18 @@ int disk_eject_from_emulator(int drive, mii_t *mii, int slot) {
     
     printf("Drive %d ejected\n", drive + 1);
     return 0;
+}
+
+// What was written to the disks and is not on the card yet (before a restart)
+void disk_flush(mii_t *mii) {
+    mii_floppy_t *floppies[2] = {NULL, NULL};
+    if (mii_slot_command(mii, g_disk2_slot, MII_SLOT_D2_GET_FLOPPY, floppies) < 0)
+        return;
+    for (int d = 0; d < 2; d++) {
+        if (!floppies[d] || !g_loaded_disks[d].loaded || floppies[d]->write_protected)
+            continue;
+        uint8_t track = floppies[d]->track_id[floppies[d]->qtrack];
+        if (track < MII_FLOPPY_TRACK_COUNT && floppies[d]->tracks[track].dirty)
+            disk_write_track(d, track, mii);
+    }
 }

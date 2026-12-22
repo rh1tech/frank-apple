@@ -1,11 +1,12 @@
 #!/bin/bash
 # Build FRANK Apple for one frank-sdk board and video output.
 #
-# Usage: ./build.sh [--board ID] [--video hdmi|dvi|vga|composite] [--console none|uart|usb]
+# Usage: ./build.sh [--board ID] [--video hdmi|dvi|vga|composite|cvbs] [--console none|uart|usb]
 #                   [--host native|pio|both|none] [--cpu MHz]
-#   --board    M1 M2 NA NB FZ FN Z0 PC AF OL (default M2)
+#   --board    M1 M2 PB NA NB FZ FN Z0 OP AF OL (default M2)
 #   --video    hdmi (every board), dvi (the HDMI driver in plain DVI, for older
-#              monitors; no HDMI sound), vga (M1, M2, PC), composite (M2, 504 MHz)
+#              monitors; no HDMI sound), vga (M1, M2, PB, OP), composite (M2,
+#              504 MHz), cvbs (PB's one-pin composite, 501 MHz)
 #   --console  the board's default unless given (see CMakeLists.txt)
 #   --host     native, pio, both or none; the board's default unless given
 #   --cpu      clk_sys in MHz: 252 (default) or 504; composite always 504
@@ -18,7 +19,7 @@ console=
 host=
 cpu=252
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while (($#)); do
     case "$1" in
@@ -37,10 +38,13 @@ while (($#)); do
     esac
 done
 
-[[ "$board" =~ ^(M1|M2|NA|NB|FZ|FN|Z0|PC|AF|OL)$ ]] || { echo "Unsupported board: $board" >&2; exit 1; }
+[[ "$board" == PC ]] && board=OP   # Olimex PICO-PC: frank-sdk's OP
+[[ "$board" =~ ^(M1|M2|PB|NA|NB|FZ|FN|Z0|OP|AF|OL)$ ]] || { echo "Unsupported board: $board" >&2; exit 1; }
 case "$video" in
     hdmi|dvi) ;;
-    vga) [[ "$board" =~ ^(M1|M2|PC)$ ]] || { echo "VGA is on M1, M2 and PC only" >&2; exit 1; } ;;
+    vga) [[ "$board" =~ ^(M1|M2|PB|OP)$ ]] || { echo "VGA is on M1, M2, PB and OP only" >&2; exit 1; } ;;
+    cvbs) [[ "$board" == PB ]] || { echo "The one-pin composite is on PB only" >&2; exit 1; }
+          cpu=501 ;;
     composite) [[ "$board" == M2 ]] || { echo "Composite is on M2 only" >&2; exit 1; }
                cpu=504 ;;   # frank-sdk runs composite at 504 MHz only
     *) echo "Invalid video output: $video" >&2; exit 1 ;;

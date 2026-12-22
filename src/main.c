@@ -29,11 +29,11 @@
 #include "mii_slot.h"
 #include "mii_disk2.h"
 #include "disk_loader.h"
-#include "mii_startscreen.h"
-#include "disk_ui.h"
+#include "apple_menu.h"
 #include "debug_log.h"
 #include "frank/platform.h"
-#include "settings_ui.h"
+#include "frank/input.h"
+#include "apple_settings.h"
 #include "console_upload.h"
 
 #include "version.h"
@@ -53,47 +53,23 @@ static volatile bool g_emulator_ready = false;
 static volatile bool video_core_iteration_in_progress = false;
 static volatile bool video_core_paused = false;
 static volatile bool video_render_requested;
-extern void apple_video_update_80(mii_t *mii);
-extern void apple_video_commit_palette(void);
-extern void apple_video_wait_flip(void);
-extern uint8_t *apple_video_back_buffer(void);
-extern void apple_video_present(void);
-extern uint8_t *apple_video_ui_open(int *width, int *height);
-extern uint8_t *apple_video_ui_buffer(int *width, int *height);
-extern void apple_video_ui_shown(void);
-extern void apple_video_ui_close(void);
-extern uint8_t *apple_video_front_buffer(void);
-extern void apple_video_ui_closed(void);
-extern bool apple_video_ui_active(void);
-extern void apple_video_clear(void);
+static uint8_t menu_wanted;   /* 1: the menu, 2: the disks; opened by the main loop */
 
-/* Pauses the emulated picture and toggles a menu; the menu takes over the
- * frame memory until the main loop sees it closed and rebuilds the picture. */
-static void toggle_ui(void (*toggle)(void), bool (*visible)(void))
+void clear_held_key(void);
+
+/* The menu, or the disks, over the paused Apple: core 1 stops drawing first,
+ * since the menus' screen is the emulator's memory (apple_menu.c). */
+static void run_menu(bool files)
 {
     video_core_paused = true;
     __dmb();
     while (video_core_iteration_in_progress)
         tight_loop_contents();
     apple_video_wait_flip();
-    toggle();
-    if (visible() && !apple_video_ui_active()) {
-        int width, height;
-        apple_video_ui_open(&width, &height);
-    }
-}
-static void toggle_disk_ui(void) {
-    if (!settings_visible())
-        toggle_ui(disk_ui_toggle, disk_ui_is_visible);
-}
-static void toggle_settings_ui(void) {
-    if (!disk_ui_is_visible())
-        toggle_ui(settings_toggle, settings_visible);
-}
-static bool ui_visible(void) { return disk_ui_is_visible() || settings_visible(); }
-static void ui_handle_key(uint8_t key) {
-    if (settings_visible()) settings_handle_key(key);
-    else disk_ui_handle_key(key);
+    apple_menu_run(files);
+    clear_held_key();
+    __dmb();
+    video_core_paused = false;
 }
 
 typedef struct {
@@ -143,7 +119,7 @@ static void cmd_perf(const char *args) {
 }
 
 static void cmd_files(const char *args) {
-    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
+    if (apple_menu_is_open()) { printf("apple: close the menu first\n"); return; }
     const char *dir = *args ? args : "/apple";
     FILINFO info;
     if (f_stat(dir, &info) != FR_OK || !(info.fattrib & AM_DIR)) {
@@ -162,7 +138,7 @@ static void cmd_files(const char *args) {
 }
 
 static void cmd_boot_disk(const char *args) {
-    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
+    if (apple_menu_is_open()) { printf("apple: close the menu first\n"); return; }
     char directory[sizeof(selected_dir)];
     const char *slash = strrchr(args, '/');
     if (!slash || !slash[1] || (size_t)(slash - args) >= sizeof(directory)) {
@@ -199,6 +175,7 @@ static void cmd_boot_disk(const char *args) {
     snprintf(selected_dir, sizeof(selected_dir), "%s", directory);
     if (disk_load_image(0, index, false) == 0 &&
         disk_mount_to_emulator(0, &g_mii, 6, 0, true, false) == 0) {
+        test80_mode = false;
         mii_reset(&g_mii, true);
         uint8_t ignored = 0;
         mii_mem_access(&g_mii, SWINTCXROMOFF, &ignored, true, true);
@@ -209,20 +186,32 @@ static void cmd_boot_disk(const char *args) {
     video_core_paused = false;
 }
 
+/* A key by its name: to the menu while one is open (as HID usages), else to
+ * the Apple */
 static void cmd_key(const char *args) {
-    if (!strcmp(args, "f11")) toggle_disk_ui();
-    else if (!strcmp(args, "f12")) toggle_settings_ui();
-    else {
-        uint8_t key = !strcmp(args, "up") ? 0x0b :
-                      !strcmp(args, "down") ? 0x0a :
-                      !strcmp(args, "left") ? 0x08 :
-                      !strcmp(args, "right") ? 0x15 :
-                      !strcmp(args, "enter") ? 0x0d :
-                      !strcmp(args, "escape") ? 0x1b :
-                      !strcmp(args, "space") ? ' ' : (uint8_t)args[0];
-        if (!key) { printf("apple: key required\n"); return; }
-        if (ui_visible()) ui_handle_key(key);
-        else mii_keypress(&g_mii, key);
+    static const struct { const char *name; uint8_t hid, apple; } keys[] = {
+        {"f11", 0x44, 0}, {"f12", 0x45, 0}, {"up", 0x52, 0x0b}, {"down", 0x51, 0x0a},
+        {"left", 0x50, 0x08}, {"right", 0x4f, 0x15}, {"enter", 0x28, 0x0d}, {"escape", 0x29, 0x1b},
+        {"space", 0x2c, ' '}, {"pgup", 0x4b, 0}, {"pgdn", 0x4e, 0}, {"insert", 0x49, 0}, {"tab", 0x2b, 0x09},
+    };
+    uint8_t hid = 0, key = (uint8_t)args[0];
+    if (key >= 'a' && key <= 'z') hid = 0x04 + key - 'a';
+    else if (key >= '1' && key <= '9') hid = 0x1e + key - '1';
+    else if (key == '0') hid = 0x27;
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (!strcmp(args, keys[i].name)) {
+            hid = keys[i].hid;
+            key = keys[i].apple;
+        }
+    if (apple_menu_is_open()) {
+        if (hid) apple_input_ui_tap(hid);
+        else printf("apple: key required\n");
+    } else if (hid == 0x44 || hid == 0x45) {
+        menu_wanted = hid == 0x44 ? 2 : 1;
+    } else if (key) {
+        mii_keypress(&g_mii, key);
+    } else {
+        printf("apple: key required\n");
     }
 }
 
@@ -236,13 +225,13 @@ static void cmd_upload(const char *args) {
 }
 
 static void cmd_test80(const char *args) {
+    if (apple_menu_is_open()) { printf("apple: close the menu first\n"); return; }
     if (!strcmp(args, "off")) {
         test80_mode = false;
         mii_reset(&g_mii, true);
         printf("apple: 80-column test ended\n");
         return;
     }
-    if (ui_visible()) { printf("apple: close the UI first\n"); return; }
     test80_mode = true;
     uint8_t ignored = 0;
     mii_mem_access(&g_mii, SW80COLON, &ignored, true, true);
@@ -369,11 +358,6 @@ static void init_palette(void) {
     for (int i = 0; i < 16; i++) {
         graphics_set_palette(i, apple2_rgb888[i]);
     }
-    // Fill remaining entries with grayscale
-    for (int i = 16; i < 256; i++) {
-        uint32_t gray = ((i & 0xE0) << 16) | ((i & 0x1C) << 11) | ((i & 0x03) << 6);
-        graphics_set_palette(i, gray);
-    }
 }
 
 // Process PS/2 keyboard input
@@ -393,21 +377,11 @@ static void process_keyboard(void) {
     while (ps2kbd_get_key(&pressed, &key)) {
         if (pressed) {
             if (key == KEY_F12) {
-                toggle_settings_ui();
+                menu_wanted = 1;
                 continue;
             }
-            // Check for F11 - disk selector toggle
             if (key == KEY_F11) {
-                toggle_disk_ui();
-                continue;
-            }
-            
-            // If disk UI is visible, send keys to it
-            if (ui_visible()) {
-                ui_handle_key(key);
-                currently_held_key = key;
-                key_hold_frames = 0;
-                sleep_ms(33);
+                menu_wanted = 2;
                 continue;
             }
             
@@ -435,17 +409,11 @@ static void process_keyboard(void) {
         if (key_hold_frames > KEY_REPEAT_INITIAL_DELAY) {
             uint32_t frames_since_delay = key_hold_frames - KEY_REPEAT_INITIAL_DELAY;
             if ((frames_since_delay % KEY_REPEAT_RATE) == 0) {
-                // If disk UI is visible, repeat keys there
-                if (ui_visible()) {
-                    ui_handle_key(currently_held_key);
-                    sleep_ms(33);
-                } else {
-                    mii_bank_t *sw = &g_mii.bank[MII_BANK_SW];
-                    uint8_t strobe = mii_bank_peek(sw, 0xc010);
-                    if (!(strobe & 0x80)) {
-                        // Strobe is clear, game processed the key - re-latch
-                        mii_keypress(&g_mii, currently_held_key);
-                    }
+                mii_bank_t *sw = &g_mii.bank[MII_BANK_SW];
+                uint8_t strobe = mii_bank_peek(sw, 0xc010);
+                if (!(strobe & 0x80)) {
+                    // Strobe is clear, game processed the key - re-latch
+                    mii_keypress(&g_mii, currently_held_key);
                 }
             }
         }
@@ -692,9 +660,8 @@ int main() {
     slot_res = mii_slot_drv_register(&g_mii, 5, "smartport");
     // TODO: log
     
-    // Initialize disk UI with emulator pointer (slot 6 is standard for Disk II)
-    disk_ui_init_with_emulator(&g_mii, 6);
-    
+    apple_menu_init(&g_mii);
+
     // Load Apple IIe ROM (16K at $C000-$FFFF)
     MII_DEBUG_PRINTF("Loading Apple IIe ROM...\n");
     load_rom(&g_mii, mii_rom_iiee, 16384, 0xC000);
@@ -741,30 +708,10 @@ int main() {
     startVIDEO(0);
     MII_DEBUG_PRINTF("HDMI started\n");
     
-    // Display start screen with system information
-    MII_DEBUG_PRINTF("Displaying start screen...\n");
-
-#if PSRAM_MAX_FREQ_MHZ
-    uint32_t bs = frank_psram_size();
-#endif
-    mii_startscreen_info_t screen_info = {
-        .title = "FRANK Apple",
-        .subtitle = "Apple IIe Emulator",
-        .version = "V" APPLE_VERSION,
-        .cpu_mhz = clock_get_hz(clk_sys) / 1000000,
-#if PSRAM_MAX_FREQ_MHZ
-        .psram_mhz = clock_get_hz(clk_sys) / 1000000 /
-            ((qmi_hw->m[1].timing & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB),
-        .psram_sz = bs,
-        .flash_mhz = clock_get_hz(clk_sys) / 1000000 /
-            ((qmi_hw->m[0].timing & QMI_M0_TIMING_CLKDIV_BITS) >> QMI_M0_TIMING_CLKDIV_LSB),
-#endif
-        .board = FRANK_BOARD_ID,
-    };
-    mii_startscreen_show(&screen_info);
+    apple_menu_welcome();
     apple_video_clear();
     init_palette();
-    apple_video_commit_palette();
+    apple_video_set_crt(g_settings.crt, g_settings.crt_strength);   /* and the palette */
 
     // Let ROM boot naturally
     MII_DEBUG_PRINTF("Running ROM boot sequence (1M cycles)...\n");
@@ -809,6 +756,8 @@ int main() {
     uint32_t boot_time_us = time_us_32();  // Track real wall-clock time
     uint32_t next_frame_deadline = boot_time_us;
 
+    bool pad_menu_closed = false;
+
     // Debug state (printed from core0 to avoid disturbing HDMI DMA on core1)
     uint32_t last_mode_key = 0xffffffffu;
     uint32_t last_fb_hash = 0;
@@ -850,15 +799,14 @@ int main() {
         }
         
         process_keyboard();
-        
+        apple_menu_dvi_check();
+
         // Poll NES gamepad and update Apple II buttons
         uint32_t combined_gamepad_state = apple_input_pad();
         
         {
             // Track previous gamepad state for edge detection
             static uint32_t prev_gamepad_state = 0;
-            static uint32_t gamepad_hold_frames = 0;
-            static uint32_t gamepad_held_button = 0;
             static bool gamepad_reset_combo_active = false;
             uint32_t gamepad_pressed = combined_gamepad_state & ~prev_gamepad_state;  // Just pressed this frame
             
@@ -876,74 +824,17 @@ int main() {
                 gamepad_reset_combo_active = false;
             }
             
-            // Gamepad repeat settings (same timing as keyboard)
-            #define GAMEPAD_REPEAT_INITIAL 30  // ~500ms at 60fps
-            #define GAMEPAD_REPEAT_RATE 4      // ~67ms between repeats
-            
-            // SELECT button toggles disk UI (like F11)
-            if (gamepad_pressed & DPAD_SELECT) {
-                toggle_disk_ui();
+            // Select opens the disks, Home or Start+Select the menu
+            if (combined_gamepad_state & DPAD_HOME ||
+                (combined_gamepad_state & (DPAD_START | DPAD_SELECT)) == (DPAD_START | DPAD_SELECT)) {
+                if (gamepad_pressed & (DPAD_HOME | DPAD_START | DPAD_SELECT))
+                    menu_wanted = 1;
+            } else if (prev_gamepad_state & ~combined_gamepad_state & DPAD_SELECT && !pad_menu_closed) {
+                menu_wanted = 2;   // let go alone: not the start of Start+Select
             }
-            
-            // If disk UI is visible, handle gamepad navigation
-            if (ui_visible()) {
-                // Track which D-pad direction is held for repeat
-                uint32_t dpad_mask = DPAD_UP | DPAD_DOWN | DPAD_LEFT | DPAD_RIGHT;
-                uint32_t dpad_held = combined_gamepad_state & dpad_mask;
-                
-                // Handle initial press
-                if (gamepad_pressed & DPAD_UP) {
-                    ui_handle_key(0x0B);
-                    gamepad_held_button = DPAD_UP;
-                    gamepad_hold_frames = 0;
-                }
-                if (gamepad_pressed & DPAD_DOWN) {
-                    ui_handle_key(0x0A);
-                    gamepad_held_button = DPAD_DOWN;
-                    gamepad_hold_frames = 0;
-                }
-                if (gamepad_pressed & DPAD_LEFT) {
-                    ui_handle_key(0x08);
-                    gamepad_held_button = DPAD_LEFT;
-                    gamepad_hold_frames = 0;
-                }
-                if (gamepad_pressed & DPAD_RIGHT) {
-                    ui_handle_key(0x15);
-                    gamepad_held_button = DPAD_RIGHT;
-                    gamepad_hold_frames = 0;
-                }
-                
-                // Handle key repeat for held D-pad
-                if (dpad_held && (dpad_held & gamepad_held_button)) {
-                    gamepad_hold_frames++;
-                    if (gamepad_hold_frames > GAMEPAD_REPEAT_INITIAL) {
-                        uint32_t since_delay = gamepad_hold_frames - GAMEPAD_REPEAT_INITIAL;
-                        if ((since_delay % GAMEPAD_REPEAT_RATE) == 0) {
-                            if (gamepad_held_button == DPAD_UP) ui_handle_key(0x0B);
-                            else if (gamepad_held_button == DPAD_DOWN) ui_handle_key(0x0A);
-                            else if (gamepad_held_button == DPAD_LEFT) ui_handle_key(0x08);
-                            else if (gamepad_held_button == DPAD_RIGHT) ui_handle_key(0x15);
-                        }
-                    }
-                } else {
-                    gamepad_held_button = 0;
-                    gamepad_hold_frames = 0;
-                }
-                
-                // A button = Enter (select) - no repeat
-                if (gamepad_pressed & DPAD_A) {
-                    ui_handle_key(0x0D);
-                }
-                // B button = Escape (cancel/back) - no repeat
-                if (gamepad_pressed & DPAD_B) {
-                    ui_handle_key(0x1B);
-                }
-                
-                // Don't update joystick/buttons while in UI
-                prev_gamepad_state = combined_gamepad_state;
-                goto skip_gamepad_emulation;
-            }
-            
+            if (!(combined_gamepad_state & DPAD_SELECT))
+                pad_menu_closed = false;
+
             prev_gamepad_state = combined_gamepad_state;
             
             mii_bank_t *sw = &g_mii.bank[MII_BANK_SW];
@@ -1013,70 +904,24 @@ int main() {
             g_mii.analog.v[0].value = joy_x;
             g_mii.analog.v[1].value = joy_y;
             
-            skip_gamepad_emulation:;  // Label for skipping when UI is visible
+            skip_gamepad_emulation:;  // Label for the reset combo
         }
         
-        // Track disk UI state changes for debugging
-        static bool disk_ui_was_visible = false;
-        static int debug_frames = 0;
-        bool disk_ui_now = ui_visible();
-        if (!disk_ui_now && apple_video_ui_active()) {
-            apple_video_ui_close();
-            mii_video_scale_to_hdmi(&g_mii.video, apple_video_front_buffer());
-            apple_video_update_80(&g_mii);
-            apple_video_ui_closed();
+        if (menu_wanted) {
+            const bool files = menu_wanted == 2;
+            menu_wanted = 0;
+            run_menu(files);
+            menu_wanted = 0;
+            pad_menu_closed = true;   // the Select held now did its work
+            test80_mode = false;
+            frame_start = next_frame_deadline = time_us_32();
         }
-        if (!disk_ui_now && video_core_paused) {
-            __dmb();
-            video_core_paused = false;
-        }
-        
-        if (disk_ui_was_visible && !disk_ui_now) {
-            // UI just closed - debug first 60 frames (1 second)
-            debug_frames = 60;
-            MII_DEBUG_PRINTF("=== DISK UI CLOSED - MONITORING ===\n");
-        }
-        disk_ui_was_visible = disk_ui_now;
 
-        __dmb();
-        if (disk_ui_now && !video_core_iteration_in_progress) {
-            bool redraw = settings_visible() ? settings_needs_redraw() : disk_ui_needs_redraw();
-            int width, height;
-            uint8_t *buffer = redraw ? apple_video_ui_buffer(&width, &height) : NULL;
-            if (buffer) {
-                /* start at the top of a frame: drawing outruns the scan-out */
-                uint32_t frame = get_frame_count();
-                while (get_frame_count() == frame)
-                    tight_loop_contents();
-                if (settings_visible())
-                    settings_render(buffer, width, height);
-                else
-                    disk_ui_render(buffer, width, height);
-                apple_video_ui_shown();
-            }
-        } else if (!disk_ui_now && !test80_mode) {
+        if (!test80_mode) {
             // Run CPU for one frame worth of cycles.
             // VBL timing is now handled by mii_video_vbl_timer_cb which toggles
             // SWVBL at the proper cycle counts during execution. This allows
             // games that wait for VBL transitions to work correctly.
-            //
-            // IMPORTANT: Don't run emulator while disk UI is visible!
-            // Games time their title screens using VBL counts. If we keep running
-            // while user navigates the disk menu, the game's timer advances and
-            // it will skip through timed sequences (like title screens).
-
-            // Debug: Check button/key state BEFORE running CPU
-            if (debug_frames > 0) {
-                mii_bank_t *sw = &g_mii.bank[MII_BANK_SW];
-                uint8_t btn0 = mii_bank_peek(sw, 0xc061);
-                uint8_t btn1 = mii_bank_peek(sw, 0xc062);
-                uint8_t key = mii_bank_peek(sw, SWKBD);
-                if (btn0 || btn1 || (key & 0x80)) {
-                    MII_DEBUG_PRINTF("F%d: BTN0=%02X BTN1=%02X KEY=%02X\n", 
-                           60 - debug_frames, btn0, btn1, key);
-                }
-                debug_frames--;
-            }
             cycles_before = g_mii.cpu.total_cycle;
 
             mii_run_cycles(&g_mii, cycles_per_frame);

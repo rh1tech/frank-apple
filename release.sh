@@ -4,8 +4,8 @@
 # Usage: ./release.sh
 # The version comes from src/version.h. Output:
 #   release/frank_apple_<board>_<video>_<MHz>_<A_BB>.uf2
-# HDMI on every board, VGA on M1, M2 and PC, each at 252 and 504 MHz;
-# composite on M2 at 504 MHz. 378 MHz is a setting (F12), not an image. No DVI
+# HDMI on every board, VGA on M1, M2, PB and OP, each at 252 and 504 MHz;
+# composite on M2 at 504 MHz, the one-pin composite on PB at 501 MHz. 378 MHz is a setting (F12), not an image. No DVI
 # images: the HDMI image is plain DVI by default (and with DEL held at power-on);
 # ./build.sh --video dvi still makes one.
 set -euo pipefail
@@ -17,10 +17,10 @@ tag="${version/./_}"
 
 configs=()
 for mhz in 252 504; do
-    for board in M1 M2 NA NB FZ FN Z0 PC AF OL; do configs+=("$board hdmi $mhz"); done
-    configs+=("M1 vga $mhz" "M2 vga $mhz" "PC vga $mhz")
+    for board in M1 M2 PB NA NB FZ FN Z0 OP AF OL; do configs+=("$board hdmi $mhz"); done
+    configs+=("M1 vga $mhz" "M2 vga $mhz" "PB vga $mhz" "OP vga $mhz")
 done
-configs+=("M2 composite 504")
+configs+=("M2 composite 504" "PB cvbs 501")
 
 mkdir -p "$root/release"
 for config in "${configs[@]}"; do

@@ -40,6 +40,13 @@ static uint8_t rp2350_card_rom[0x0F00] __aligned(256);   // Card ROM area ($C100
 
 uint8_t vram[2 * RAM_PAGES_PER_POOL * RAM_PAGE_SIZE] __aligned(4096);
 
+/* the menus' screen borrows it while the emulator is paused (apple_mem.c) */
+uint8_t *mii_ram_cache(size_t *n)
+{
+	*n = sizeof(vram);
+	return vram;
+}
+
 static vram_t main_vram_d = {
 	.filename = "/tmp/mii_main.swap",
 	.raw = vram

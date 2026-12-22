@@ -1,10 +1,66 @@
 #include "apple_io.h"
 #include "frank/input.h"
 
+#include <string.h>
+
 static uint8_t modifiers;
 static bool delete_down, turbo, speed_overlay;
 static bool keypad[10];
 static uint8_t translated[256];
+
+/* While a menu is shown the keys go to its queue as they come (HID usages,
+ * ui_hal_pico.c), not to the Apple. */
+static bool ui_mode;
+static struct { uint8_t hid; bool down; } ui_q[32];
+static uint8_t ui_w, ui_r;
+static uint8_t tap_hid, tap_polls;   /* the console's apple-key, let go after a few polls */
+
+static void ui_push(uint8_t hid, bool down)
+{
+    if ((uint8_t)(ui_w - ui_r) >= 32) return;
+    ui_q[ui_w % 32].hid = hid;
+    ui_q[ui_w++ % 32].down = down;
+}
+
+/* On either side nothing is held: a key's release may go to the other */
+void apple_input_set_ui_mode(bool on)
+{
+    ui_mode = on;
+    ui_r = ui_w = 0;
+    tap_polls = 0;
+    modifiers = 0;
+    delete_down = false;
+    memset(keypad, 0, sizeof(keypad));
+    memset(translated, 0, sizeof(translated));
+}
+
+void apple_input_ui_poll(void)
+{
+    if (tap_polls && !--tap_polls) ui_push(tap_hid, false);
+    frank_input_poll();
+    frank_key_t ev;
+    while (frank_input_key(&ev)) ui_push(ev.key, ev.down);
+    int dx, dy, wheel;
+    uint8_t buttons;
+    (void)frank_input_mouse(&dx, &dy, &wheel, &buttons);   /* moved over a menu */
+}
+
+bool apple_input_ui_key(uint8_t *hid, bool *down)
+{
+    if (ui_r == ui_w) return false;
+    *hid = ui_q[ui_r % 32].hid;
+    *down = ui_q[ui_r++ % 32].down;
+    return true;
+}
+
+void apple_input_ui_tap(uint8_t hid)
+{
+    if (!ui_mode) return;
+    if (tap_polls) ui_push(tap_hid, false);
+    ui_push(hid, true);
+    tap_hid = hid;
+    tap_polls = 3;
+}
 
 void ps2kbd_init(void) { frank_input_init(); }
 void ps2kbd_tick(void) { frank_input_poll(); }
@@ -40,6 +96,7 @@ uint32_t apple_input_pad(void)
     if (pad & FRANK_PAD_EAST) result |= DPAD_B;
     if (pad & FRANK_PAD_START) result |= DPAD_START;
     if (pad & FRANK_PAD_SELECT) result |= DPAD_SELECT;
+    if (pad & FRANK_PAD_HOME) result |= DPAD_HOME;
     return result;
 }
 

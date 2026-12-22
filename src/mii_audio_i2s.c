@@ -18,7 +18,7 @@
 
 #include "mii_audio.h"
 #include "frank/audio.h"
-#include "settings_ui.h"
+#include "apple_settings.h"
 
 
 //=============================================================================
