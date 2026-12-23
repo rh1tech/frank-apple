@@ -1,0 +1,104 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rh1tech/frank-firmware/main/schema/firmware.schema.json",
+  "schema": 1,
+  "slug": "frank-apple",
+  "name": "frank-apple",
+  "category": "console",
+  "authors": [
+    "Mikhail Matveev",
+    "DnCraptor"
+  ],
+  "psram": "optional",
+  "audio": [
+    "PWM",
+    "I2S"
+  ],
+  "text": {
+    "en": {
+      "excerpt": "An Apple IIe with a Disk II drive and all its video modes.",
+      "summary": "An Apple IIe with a Disk II drive and all its video modes.",
+      "history": "Apple introduced the //e in January 1983 as the longest-lived member of the Apple II line, staying in production for an entire decade. With 64 KB of RAM out of the box, expandable up to 1 MB, and built-in support for ProDOS, it became the standard machine in American classrooms through the 1980s — for many people the first computer they ever sat in front of. Educational landmarks like Oregon Trail, Where in the World Is Carmen Sandiego? and the original Karateka all shipped on its 5.25\" floppies.",
+      "highlights": [
+        "65C02 core with all Apple //e video modes (Text, Lo-Res, Hi-Res, Double Hi-Res).",
+        "Native 320×240 HDMI or VGA output via PIO.",
+        "I2S or PWM audio, selectable at build (PWM is the default).",
+        "Disk II floppy support for DSK, NIB, WOZ, and BDSK images, with disk-write-back.",
+        "PS/2 keyboard, USB HID keyboard, NES gamepad over USB.",
+        "Builds for both RP2040 and RP2350; PSRAM optional."
+      ]
+    },
+    "ru": {
+      "excerpt": "Apple IIe с дисководом Disk II и всеми видеорежимами.",
+      "summary": "Apple IIe с дисководом Disk II и всеми видеорежимами.",
+      "history": "Apple //e был представлен в январе 1983 года и стал самой долгоживущей моделью семейства Apple II: производство велось около десяти лет. Базовая конфигурация включала 64 КБ оперативной памяти с возможностью расширения до 1 МБ и встроенную поддержку ProDOS. На протяжении 1980-х годов компьютер широко использовался в учебных заведениях США. На его дискетах формата 5,25 дюйма были изданы такие значимые образовательные и приключенческие программы, как Oregon Trail, Where in the World Is Carmen Sandiego? и оригинальная Karateka.",
+      "highlights": [
+        "Ядро 65C02 со всеми нативными видеорежимами Apple //e (Text, Lo-Res, Hi-Res, Double Hi-Res).",
+        "Нативный вывод изображения 320×240 по HDMI или VGA через PIO.",
+        "Вывод звука по I2S или PWM (по умолчанию используется PWM).",
+        "Поддержка Disk II с образами DSK, NIB, WOZ и BDSK; запись изменений обратно в образ.",
+        "Поддержка PS/2-клавиатуры, USB HID-клавиатуры и NES-геймпада через USB.",
+        "Сборка под RP2040 и RP2350; PSRAM не обязателен."
+      ]
+    },
+    "uk": {
+      "excerpt": "Apple IIe з дисководом Disk II та всіма відеорежимами.",
+      "summary": "Apple IIe з дисководом Disk II та всіма відеорежимами.",
+      "history": "Apple //e було представлено в січні 1983 року, і модель стала найдовшою в серії Apple II: виробництво тривало близько десяти років. Базова конфігурація включала 64 КБ оперативної пам’яті з можливістю розширення до 1 МБ та вбудовану підтримку ProDOS. Упродовж 1980-х років комп’ютер широко використовувався в навчальних закладах США. На його дискетах формату 5,25 дюйма було видано такі значущі освітні та пригодницькі програми, як Oregon Trail, Where in the World Is Carmen Sandiego? та оригінальна Karateka.",
+      "highlights": [
+        "Ядро 65C02 з усіма нативними відеорежимами Apple //e (Text, Lo-Res, Hi-Res, Double Hi-Res).",
+        "Нативне виведення зображення 320×240 по HDMI або VGA через PIO.",
+        "Виведення звуку по I2S або PWM (за замовчуванням використовується PWM).",
+        "Підтримка Disk II з образами DSK, NIB, WOZ та BDSK; запис змін назад в образ.",
+        "Підтримка PS/2-клавіатури, USB HID-клавіатури та NES-геймпада через USB.",
+        "Складання під RP2040 та RP2350; PSRAM не обов’язковий."
+      ]
+    },
+    "be": {
+      "excerpt": "Apple IIe з дыскаводам Disk II і ўсімі відэарэжымамі.",
+      "summary": "Apple IIe з дыскаводам Disk II і ўсімі відэарэжымамі.",
+      "history": "Apple //e быў прадстаўлены ў студзені 1983 года, і мадэль стала самай доўгажыхарнай у серыі Apple II: вытворчасць вялася каля дзесяці гадоў. Базавая канфігурацыя ўключала 64 КБ аператыўнай памяці з магчымасцю пашырэння да 1 МБ і ўбудаваную падтрымку ProDOS. На працягу 1980-х гадоў кампутар шырока выкарыстоўваўся ў навучальных установах ЗША. На яго дыскетах фармату 5,25 цаля былі выдадзены такія значныя адукацыйныя і прыгодніцкія праграмы, як Oregon Trail, Where in the World Is Carmen Sandiego? і арыгінальная Karateka.",
+      "highlights": [
+        "Ядро 65C02 з усімі натыўнымі відэарэжымамі Apple //e (Text, Lo-Res, Hi-Res, Double Hi-Res).",
+        "Натыўны вывад выявы 320×240 па HDMI або VGA праз PIO.",
+        "Вывад гуку па I2S або PWM (па змаўчанні выкарыстоўваецца PWM).",
+        "Падтрымка Disk II з вобразамі DSK, NIB, WOZ і BDSK; запіс змен назад у вобраз.",
+        "Падтрымка PS/2-клавіятуры, USB HID-клавіятуры і NES-геймпада праз USB.",
+        "Зборка пад RP2040 і RP2350; PSRAM не абавязковы."
+      ]
+    },
+    "de": {
+      "excerpt": "Ein Apple IIe mit Disk-II-Laufwerk und allen Grafikmodi.",
+      "summary": "Ein Apple IIe mit Disk-II-Laufwerk und allen Grafikmodi.",
+      "history": "Apple stellte den //e im Januar 1983 vor; er wurde zum langlebigsten Mitglied der Apple-II-Reihe und blieb ein ganzes Jahrzehnt in Produktion. Mit 64 KB RAM ab Werk, erweiterbar auf bis zu 1 MB, und integrierter ProDOS-Unterstützung wurde er in den 1980ern zum Standardrechner in US-amerikanischen Klassenzimmern — für viele Menschen der erste Computer überhaupt. Bildungsklassiker wie Oregon Trail, Where in the World Is Carmen Sandiego? und das originale Karateka erschienen alle auf seinen 5,25\"-Disketten.",
+      "highlights": [
+        "65C02-Kern mit allen Apple-//e-Videomodi (Text, Lo-Res, Hi-Res, Double Hi-Res).",
+        "Native HDMI- oder VGA-Ausgabe in 320×240 über PIO.",
+        "I2S- oder PWM-Audio, zur Build-Zeit auswählbar (Standard ist PWM).",
+        "Disk-II-Floppy-Unterstützung für DSK-, NIB-, WOZ- und BDSK-Images mit Rückschreiben.",
+        "PS/2-Tastatur, USB-HID-Tastatur und NES-Gamepad über USB.",
+        "Builds für RP2040 und RP2350; PSRAM optional."
+      ]
+    }
+  },
+  "screenshots": [
+    "screens/screen2.png",
+    "screens/screen1.png",
+    "screens/screen3.png",
+    "screens/screen4.png"
+  ],
+  "entries": [
+    {
+      "id": "apple",
+      "title": "Apple //e",
+      "description": "An Apple //e on MII: 65C02 and every video mode up to Double Hi-Res. Loads DSK, NIB and WOZ disks from the SD card.",
+      "controls": "Keyboard, NES/USB pad. F11: disks, Alt/Win: Open/Closed Apple, Ctrl+Alt+Del: reset.",
+      "cover": "cover.png",
+      "coverCredit": {
+        "source": "[File:Apple_IIe.jpg](https://commons.wikimedia.org/wiki/File:Apple_IIe.jpg)",
+        "author": "Bilby",
+        "licence": "CC BY 3.0",
+        "notes": "Apple IIe; BiRefNet cutout; Commons file: Apple IIe.jpg"
+      }
+    }
+  ]
+}
