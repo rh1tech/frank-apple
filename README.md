@@ -1,6 +1,8 @@
-# FRANK Apple
+<a href="https://frank2350.com/"><img src="https://raw.githubusercontent.com/rh1tech/frank/master/.github/frank-banner.svg" alt="FRANK: small boards that run old computers and consoles. frank2350.com, rh1.tech, by Mikhail Matveev" width="100%"></a>
 
-Official page: **[frank.rh1.tech](https://frank.rh1.tech/)** — hub for all FRANK boards and firmware.
+<p align="center"><a href="https://frank2350.com/"><b>frank2350.com</b></a> · <a href="https://frank2350.com/firmware">All firmware</a> · <a href="https://rh1.tech/">rh1.tech</a></p>
+
+# FRANK Apple
 
 Apple IIe emulator for RP2350 boards with 8 MB of PSRAM, built with
 [frank-sdk](https://github.com/rh1tech/frank-sdk). HDMI, VGA or composite
