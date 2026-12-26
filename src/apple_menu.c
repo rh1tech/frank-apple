@@ -201,8 +201,10 @@ void apple_menu_need_roms(void)
     apple_menu_init(NULL);
     if (screen_on()) need_roms_draw("Apple //e", APPLE_ROMS_DIR, apple_roms_files);
     settings_boot_ok();   /* not the clocks' fault */
+    frank_boot_ok();
     printf("roms: waiting for them in " APPLE_ROMS_DIR "\n");
     for (uint32_t t = 0;; t++) {
+        frank_watchdog_feed();
         frank_console_poll(NULL, NULL);
         sleep_ms(20);
         if (t % 100 != 99) continue;
