@@ -12,6 +12,9 @@ struct mii_t;
 
 /* After the picture, the keyboard and mii_init() */
 void apple_menu_init(struct mii_t *mii);
+/* Instead of mii_init() when the ROMs are not on the card: says which, and
+ * restarts once they are */
+void apple_menu_need_roms(void) __attribute__((noreturn));
 /* The welcome screen, before the Apple starts; any button cuts it short */
 void apple_menu_welcome(void);
 /* Every frame: DEL held at power-on gives DVI with the welcome screen off too */

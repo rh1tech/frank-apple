@@ -10,12 +10,17 @@
 
 #include "gfx.h"
 
-/* the //e's video ROM (mii_rom_iiee_video.c): 8 rows a character, the dots
+/* the //e's video ROM, from the SD card (apple_roms.c): 8 rows a character, the dots
  * from bit 0 on, lit where the bit is clear; from 0x80 on the characters
  * not inverted, in ASCII's order */
-extern const uint8_t mii_rom_iiee_video[4096];
+static const uint8_t *video_rom;
+static const uint8_t blank[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
-static inline const uint8_t *glyph(uint8_t c) { return mii_rom_iiee_video + ((c < 0x80 ? c : '?') | 0x80) * 8; }
+void pix_set_rom(const uint8_t *rom) { video_rom = rom; }
+
+static inline const uint8_t *glyph(uint8_t c) {
+    return video_rom ? video_rom + ((c < 0x80 ? c : '?') | 0x80) * 8 : blank;
+}
 static inline bool dot(uint8_t bits, int k) { return !(bits >> k & 1); }
 
 int pix_width(const char *s, int scale) { return (int)strlen(s) * PIX_W * scale; }

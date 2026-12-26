@@ -17,6 +17,7 @@
 
 #include "apple_io.h"
 #include "apple_mem.h"
+#include "apple_roms.h"
 #include "apple_settings.h"
 #include "disk_loader.h"
 #include "ff.h"
@@ -25,6 +26,7 @@
 #include "frank/platform.h"
 #include "hardware/clocks.h"
 #include "hardware/structs/qmi.h"
+#include "pico/time.h"
 #include "mii.h"
 #include "mii_audio_i2s.h"
 #include "mii_bank.h"
@@ -34,6 +36,7 @@
 #include "browser.h"
 #include "browser_view.h"
 #include "ingame.h"
+#include "need_roms.h"
 #include "settings_ui.h"
 #include "ui_core.h"
 #include "ui_hal.h"
@@ -191,6 +194,21 @@ static void screen_off(void)
     apple_video_resume();
     apple_input_set_ui_mode(false);
     is_open = false;
+}
+
+void apple_menu_need_roms(void)
+{
+    apple_menu_init(NULL);
+    if (screen_on()) need_roms_draw("Apple //e", APPLE_ROMS_DIR, apple_roms_files);
+    settings_boot_ok();   /* not the clocks' fault */
+    printf("roms: waiting for them in " APPLE_ROMS_DIR "\n");
+    for (uint32_t t = 0;; t++) {
+        frank_console_poll(NULL, NULL);
+        sleep_ms(20);
+        if (t % 100 != 99) continue;
+        f_unmount("");
+        if (disk_loader_init() == 0 && apple_roms_load()) frank_reboot_clean(false);
+    }
 }
 
 /* Asked every frame. DEL held while the board starts, or pressed while this

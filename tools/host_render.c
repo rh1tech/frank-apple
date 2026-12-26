@@ -22,6 +22,8 @@
 #include "ui/settings_ui.h"
 #include "ui/ui_core.h"
 #include "ui/welcome.h"
+#include "need_roms.h"
+#include "pixfont.h"
 
 /* ---- FatFs on stdio ---- */
 
@@ -176,9 +178,7 @@ static const si_cat_t cats[] = {
 };
 
 /* a BASIC screen for the paused Apple */
-extern const uint8_t mii_rom_iiee_video[4096];
-struct mii_rom_t;
-void mii_rom_register(struct mii_rom_t *rom) { (void)rom; }
+static const uint8_t *video_rom;
 static void basic_shot(uint8_t *shot, uint8_t (*rgb)[3]) {
     static const char *const text[] = {"               APPLE //E", "", "", "PRODOS BASIC 1.5", "COPYRIGHT APPLE  1983-92", "",
                                        "]PRINT \"HELLO\"", "HELLO", "", "]"};
@@ -189,7 +189,7 @@ static void basic_shot(uint8_t *shot, uint8_t (*rgb)[3]) {
         for (int c = 0; text[r][c]; c++)
             for (int j = 0; j < 8; j++)
                 for (int i = 0; i < 7; i++)
-                    if (!(mii_rom_iiee_video[((uint8_t)text[r][c] | 0x80) * 8 + j] >> i & 1))
+                    if (!(video_rom[((uint8_t)text[r][c] | 0x80) * 8 + j] >> i & 1))
                         shot[(24 + r * 8 + j) * SHOT_W + 20 + c * 7 + i] = 15;
 }
 
@@ -199,10 +199,32 @@ static bool busy(const char *dir, const char *name) {
     return getenv("BUSY") && !strcmp(name, "DOS33.dsk");
 }
 
+/* a ROM out of the card's copy ($SD): the firmware carries none */
+static const uint8_t *card_rom(const char *path, size_t size) {
+    char p[512];
+    snprintf(p, sizeof p, "%s%s", getenv("SD") ? getenv("SD") : ".", path);
+    FILE *f = fopen(p, "rb");
+    uint8_t *rom = calloc(1, size);
+    if (!f || fread(rom, 1, size, f) != size) {
+        fprintf(stderr, "%s is needed\n", p);
+        exit(1);
+    }
+    fclose(f);
+    return rom;
+}
+
 int main(int argc, char **argv) {
     out_dir = argc > 1 ? argv[1] : ".";
     pio = getenv("FN_PIO") != NULL;
     ui_init();
+    video_rom = card_rom("/apple/roms/video.rom", 4096);
+    pix_set_rom(video_rom);
+
+    static const step_t s_need[] = {{2, 0, "need_roms"}, {-1, 0, NULL}};
+    run(s_need);
+    static const char *const files[] = {"apple2e.rom - the enhanced //e, 16 KB (342-0304 + 342-0303)", "video.rom - its characters, 4 KB (342-0265)", "disk2.rom - the Disk II card, 256 bytes (341-0027)", NULL};
+    need_roms_draw("Apple //e", "/apple/roms", files);
+    ui_hal_wait_vblank();   /* the frame that is saved: after the one that presents it */
     static const step_t s_welcome[] = {{40, 0, "welcome"}, {110, 0, "welcome_2"}, {160, 0, "welcome_3"},
                                        {260, 0, "welcome_4"}, {330, 0, "welcome_5"}, {400, 0, "welcome_6"}, {405, UI_BTN_A, NULL}, {-1, 0, NULL}};
     run(s_welcome);

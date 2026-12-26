@@ -21,6 +21,7 @@
 #include "mii_sw.h"
 #include "mii_bank.h"
 #include "mii_rom.h"
+#include "apple_roms.h"
 #include "mii_video.h"
 #include "mii_65c02.h"
 #include "mii_analog.h"
@@ -305,10 +306,6 @@ int mii_cpu_disasm_one(char *buf, size_t buflen, mii_cpu_t *cpu,
     return 0;  // No disassembly support
 }
 
-// External ROM data (from ROM files)
-extern const uint8_t mii_rom_iiee[16384];
-extern uint8_t mii_rom_iiee_video[4096];
-
 // HDMI framebuffer dimensions (driver line-doubles to 640x480)
 #undef HDMI_WIDTH
 #undef HDMI_HEIGHT
@@ -488,59 +485,6 @@ void __not_in_flash_func(apple_video_idle)(void) {
         video_core_iteration();
 }
 
-// Static ROM structure for character ROM (in case auto-registration fails)
-static mii_rom_t char_rom_fallback = {
-    .name = "iiee_video",
-    .class = "video",
-    .description = "Apple IIe Video ROM",
-    .rom = NULL, // Will be set in load_char_rom
-    .len = 4096,
-};
-
-// Static ROM structure for main Apple IIe ROM
-static mii_rom_t main_rom_struct = {
-    .name = "iiee",
-    .class = "main",
-    .description = "Apple IIe Enhanced ROM",
-    .rom = NULL, // Will be set in load_rom
-    .len = 16384,
-};
-
-// Load ROM into memory bank and register with ROM system
-static void load_rom(mii_t *mii, const uint8_t *rom, size_t len, uint16_t addr) {
-    // Register with the ROM system so mii_rom_get("iiee") works
-    main_rom_struct.rom = rom;
-    main_rom_struct.len = len;
-    mii_rom_register(&main_rom_struct);
-    MII_DEBUG_PRINTF("Loaded %zu bytes ROM at $%04X\n", len, addr);
-}
-
-// Load character ROM
-static void load_char_rom(mii_t *mii, const uint8_t *rom, size_t len) {
-    // Ensure we always end up with a descriptor whose .rom points at real bytes.
-    // On RP2350 we don't run the desktop ROM loader, so any auto-registered
-    // descriptor may exist but still have a NULL .rom.
-    mii_rom_t *video_rom = mii_rom_get("iiee_video");
-    if (video_rom && video_rom->rom) {
-        mii->video.rom = video_rom;
-        MII_DEBUG_PRINTF("Loaded %zu bytes character ROM (auto-registered)\n", len);
-        return;
-    }
-
-    // Fall back to direct pointer (or patch the descriptor if it exists but is empty).
-    if (video_rom) {
-        video_rom->rom = rom;
-        video_rom->len = len;
-        mii->video.rom = video_rom;
-        MII_DEBUG_PRINTF("Loaded %zu bytes character ROM (patched descriptor)\n", len);
-    } else {
-        char_rom_fallback.rom = rom;
-        char_rom_fallback.len = len;
-        mii->video.rom = &char_rom_fallback;
-        MII_DEBUG_PRINTF("Loaded %zu bytes character ROM (fallback)\n", len);
-    }
-}
-
 const uint32_t a2_cycles_per_second = 1023000;
 const uint32_t cycles_per_frame = 17030;  // 12480 visible + 4550 vblank
 
@@ -619,6 +563,7 @@ int main() {
     
     // Initialize the Apple IIe emulator
     MII_DEBUG_PRINTF("Initializing Apple IIe emulator...\n");
+    if (!sd_ok || !apple_roms_load()) apple_menu_need_roms();
     mii_init(&g_mii);
 
     // RP2350 mii_init() skips mii_video_init(); seed video-related SW registers.
@@ -662,43 +607,9 @@ int main() {
     
     apple_menu_init(&g_mii);
 
-    // Load Apple IIe ROM (16K at $C000-$FFFF)
-    MII_DEBUG_PRINTF("Loading Apple IIe ROM...\n");
-    load_rom(&g_mii, mii_rom_iiee, 16384, 0xC000);
+    // The ROMs are registered (apple_roms.c); the video needs its own
+    g_mii.video.rom = mii_rom_get("iiee_video");
 
-    // Debug: Check reset vector in ROM
-    mii_bank_t *rom_bank = &g_mii.bank[MII_BANK_ROM];
-    uint8_t rst_lo = mii_bank_peek(rom_bank, 0xFFFC);
-    uint8_t rst_hi = mii_bank_peek(rom_bank, 0xFFFD);
-    MII_DEBUG_PRINTF("ROM Reset vector at $FFFC-$FFFD: $%02X%02X\n", rst_hi, rst_lo);
-    MII_DEBUG_PRINTF("ROM bank: base=$%04X, mem=%p\n", (unsigned)rom_bank->base, rom_bank->mem);
-    
-    // Also check raw ROM data
-    MII_DEBUG_PRINTF("Raw ROM bytes at offset 0x3FFC-0x3FFD: %02X %02X\n", 
-           mii_rom_iiee[0x3FFC], mii_rom_iiee[0x3FFD]);
-    
-    // Debug: Check slot 3 ROM area ($C3FC)
-        MII_DEBUG_PRINTF("Slot 3 area: ROM @$C300-$C3FF:\n");
-        MII_DEBUG_PRINTF("  Raw ROM offset 0x0300: %02X %02X %02X %02X\n",
-           mii_rom_iiee[0x0300], mii_rom_iiee[0x0301], mii_rom_iiee[0x0302], mii_rom_iiee[0x0303]);
-        MII_DEBUG_PRINTF("  Raw ROM offset 0x03FC: %02X %02X %02X %02X\n",
-           mii_rom_iiee[0x03FC], mii_rom_iiee[0x03FD], mii_rom_iiee[0x03FE], mii_rom_iiee[0x03FF]);
-        MII_DEBUG_PRINTF("  Bank peek $C3FC: %02X\n", mii_bank_peek(rom_bank, 0xC3FC));
-        MII_DEBUG_PRINTF("  Direct mem[0x03FC]: %02X\n", rom_bank->mem[0x03FC]);
-    
-    // Load character ROM
-    MII_DEBUG_PRINTF("Loading character ROM...\n");
-    load_char_rom(&g_mii, mii_rom_iiee_video, 4096);
-    if (g_mii.video.rom && g_mii.video.rom->rom) {
-        const uint8_t *p = (const uint8_t *)g_mii.video.rom->rom;
-        MII_DEBUG_PRINTF("Char ROM: desc=%p bytes=%p len=%u first=%02X %02X %02X %02X\n",
-               (void *)g_mii.video.rom, (void *)p, (unsigned)g_mii.video.rom->len,
-               p[0], p[1], p[2], p[3]);
-    } else {
-        MII_DEBUG_PRINTF("ERROR: Char ROM missing (desc=%p)\n", (void *)g_mii.video.rom);
-        while(1);
-    }
-    
     // Reset the emulator - this sets reset flag and state to RUNNING
     MII_DEBUG_PRINTF("Resetting emulator...\n");
     mii_reset(&g_mii, true);

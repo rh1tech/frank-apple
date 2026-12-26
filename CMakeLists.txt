@@ -62,11 +62,11 @@ add_subdirectory(frank-sdk)
 
 add_executable(frank-apple
     src/main.c src/mii_65c02.c src/mii_bank.c src/mii_video.c
-    src/mii_rom.c src/mii.c src/mii_rom_iiee.c src/mii_rom_iiee_video.c
+    src/mii_rom.c src/mii.c src/apple_roms.c src/ui/need_roms.c
     src/disk_loader.c src/mii_analog.c
     src/mii_slot.c src/mii_dd_stub.c src/mii_floppy.c src/mii_disk2.c
     src/mii_dsk.c src/mii_nib.c src/mii_woz.c src/mii_vcd_stub.c
-    src/mii_rom_disk2_p5.c src/mii_smartport.c src/mii_audio_i2s.c
+    src/mii_smartport.c src/mii_audio_i2s.c
     src/mii_audio.c src/frank_video_adapter.c src/frank_input_adapter.c
     src/apple_settings.c src/speed_text.c src/console_upload.c
     # the menus (src/ui, frank-build's and frank-idtech1's, in the Apple's

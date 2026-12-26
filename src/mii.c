@@ -32,7 +32,6 @@ _mii_cpu_direct_access_cb(
 
 mii_slot_drv_t * mii_slot_drv_list = NULL;
 
-extern const uint8_t mii_rom_iiee[16384];
 
 // Static memory arrays for RP2350 (no malloc/realloc)
 static uint8_t rp2350_sw_mem[256] __aligned(256);        // Soft switch area
@@ -133,7 +132,7 @@ static const mii_bank_t	_mii_banks_init[MII_BANK_COUNT] = {
 		.name = "ROM",
 		.base = 0xc000,
 		.size = 0x40, // 64 pages, 16KB
-		.ua.raw = (uint8_t*)mii_rom_iiee,
+		.ua.raw = NULL, // mii_reset(): the ROM read from the SD card (apple_roms.c)
 		.ro = 1,
 		.no_alloc = 1,
 	},

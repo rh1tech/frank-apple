@@ -741,6 +741,7 @@ int disk_loader_init(void) {
     fr = f_mkdir("/apple");
     if (fr != FR_OK && fr != FR_EXIST)
         printf("Cannot create /apple directory (%d)\n", fr);
+    f_mkdir("/apple/roms");
     
     sd_mounted = true;
     printf("SD card mounted successfully\n");

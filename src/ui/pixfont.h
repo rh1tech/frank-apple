@@ -1,6 +1,6 @@
 /*
  * frank-apple — the menus' pixel font: the Apple //e's own characters, 7x8
- * cells, out of its video ROM (mii_rom_iiee_video.c), each dot drawn as a
+ * cells, out of its video ROM (read from the SD card), each dot drawn as a
  * box of xs x ys. For the logo, headings, the disks' catalogs and the
  * welcome screen; running text is Inter (font.h).
  *
@@ -15,6 +15,8 @@
 #define PIX_H 8
 
 
+/* The 4 KB video ROM; before it nothing is drawn */
+void pix_set_rom(const uint8_t *rom);
 /* Width of s at scale, in pixels (every character PIX_W) */
 int pix_width(const char *s, int scale);
 /* s with its top at y, each pixel scale x scale; rows: PIX_H palette

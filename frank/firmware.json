@@ -85,7 +85,7 @@
     {
       "id": "apple",
       "title": "Apple //e",
-      "description": "An Apple //e on MII: 65C02 and every video mode up to Double Hi-Res. Loads DSK, NIB and WOZ disks from the SD card.",
+      "description": "An Apple //e on MII: 65C02 and every video mode up to Double Hi-Res. Loads DSK, NIB and WOZ disks from the SD card, and the ROMs, which you supply.",
       "controls": "Keyboard, NES/USB pad. F11: disks, Alt/Win: Open/Closed Apple, Ctrl+Alt+Del: reset.",
       "cover": "cover.png",
       "coverCredit": {

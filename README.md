@@ -74,6 +74,18 @@ sockets take a keyboard, a hub or a gamepad.
 2. Hold BOOTSEL, plug the board in and copy the UF2 to the RP2350 drive, or run
    `picotool load -f FILE.uf2`.
 3. Format an SD card as FAT32 and put disk images in `/apple`.
+4. Put the //e's ROMs in `/apple/roms`. They are not part of the firmware: use
+   dumps of your own machine.
+
+   | File | What | Size | CRC32 |
+   |---|---|---|---|
+   | `apple2e.rom` | the enhanced //e's ROM, C000-FFFF | 16 KB | `1d70b193` |
+   | `video.rom` | the enhanced //e's video ROM (US) | 4 KB | `2651014d` |
+   | `disk2.rom` | the Disk II card's boot ROM (P5) | 256 bytes | `ce7144f6` |
+
+   `apple2e.rom` can also be the two 8 KB chips, `342-0304-a` and `342-0303-a`.
+   Without the ROMs the firmware shows which files are missing, and starts when
+   they are there.
 
 ## Using it
 
