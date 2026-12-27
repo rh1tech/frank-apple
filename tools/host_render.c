@@ -137,6 +137,7 @@ void *ui_hal_alloc(size_t n) { return calloc(1, n); }
 uint32_t ui_hal_ms(void) { return ms; }
 uint32_t ui_hal_buttons(void) { return held_now; }
 bool ui_hal_kbd_hints(void) { return getenv("KBD") != NULL; }
+bool ui_hal_shadow(void) { return !getenv("NOSHADOW"); }
 bool ui_hal_text_crisp(void) { return getenv("CVBS") != NULL; }
 int ui_hal_char(void) { return 0; }
 int ui_hal_key_pressed(void) { return 0; }

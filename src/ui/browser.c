@@ -276,7 +276,7 @@ static bool more(browser_pick_t *pick, bool *deleted) {
     ways[n++] = W_DELETE;
     const int h = 58 + n * 28 + 12, y = (GFX_H - h) / 2;
     gfx_target(ui_back);
-    gfx_shadow(WIN_X, y + 8, WIN_W, h, 2, 16, 12, RAMP_SHADOW);
+    if (ui_hal_shadow()) gfx_shadow(WIN_X, y + 8, WIN_W, h, 2, 16, 12, RAMP_SHADOW);
     int at = 0;
     bool rebuild = false;
     for (;;) {

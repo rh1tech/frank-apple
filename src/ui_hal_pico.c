@@ -52,6 +52,14 @@ void *ui_hal_alloc(size_t n) { return frank_psram_malloc(n); }
 
 uint32_t ui_hal_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
+bool ui_hal_shadow(void) {
+#if FRANK_VIDEO_OUT_VGA || FRANK_VIDEO_OUT_COMPOSITE || FRANK_VIDEO_OUT_CVBS || FRANK_VIDEO_OUT_TV || FRANK_VIDEO_OUT_TFT
+    return false;
+#else
+    return true;
+#endif
+}
+
 bool ui_hal_text_crisp(void) {
     return !strcmp(frank_video_backend(), "composite") || !strcmp(frank_video_backend(), "cvbs");
 }

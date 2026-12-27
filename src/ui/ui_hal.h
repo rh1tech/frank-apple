@@ -56,6 +56,8 @@ uint32_t ui_hal_buttons(void);
 bool ui_hal_kbd_hints(void);
 /* The picture is composite: text without edge levels, bolder (gfx.h text_crisp) */
 bool ui_hal_text_crisp(void);
+/* Soft shadows: on HDMI only, the other outputs have too few levels for them */
+bool ui_hal_shadow(void);
 /* A typed character for search (0: none) */
 int ui_hal_char(void);
 /* the first keyboard key pressed since the last call (HID usage), 0: none */
