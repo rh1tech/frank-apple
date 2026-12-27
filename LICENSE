@@ -32,9 +32,9 @@ This project incorporates code from the following projects:
    License: MIT
 
 2. Apple2TS (https://github.com/ct6502/apple2ts)
-   Copyright (c) Chris Torrence and Michael Morrison
-   Reference implementation for Apple II emulation
-   License: CC BY-SA 4.0 (Creative Commons Attribution-ShareAlike)
+   Copyright (c) 2026 Chris Torrence and the Apple2TS contributors
+   Reference for the hard disk's and the speaker's emulation
+   License: MIT
 
 3. frank-sdk (https://github.com/rh1tech/frank-sdk), a git submodule
    Copyright (c) 2026 Mikhail Matveev
@@ -48,6 +48,3 @@ This project incorporates code from the following projects:
    License: FatFs License (BSD-style)
 
 The full text of the MIT license is provided above.
-
-For the CC BY-SA 4.0 license, see:
-https://creativecommons.org/licenses/by-sa/4.0/
