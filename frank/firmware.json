@@ -8,7 +8,7 @@
     "Mikhail Matveev",
     "DnCraptor"
   ],
-  "psram": "optional",
+  "psram": "required",
   "audio": [
     "PWM",
     "I2S"
